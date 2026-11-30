@@ -84,7 +84,7 @@ export default function TeamWorkspace({ token }) {
     {data.tasks.some((row) => row.status === "waiting_input") && <div className="team-input-tasks"><h3>待完成登录验证</h3>{data.tasks.filter((row) => row.status === "waiting_input").map((row) => <div key={row.id}><Mail size={15} /><span>{row.email}</span><button type="button" className="secondary-button" onClick={() => setPrompt(row)}>输入{row.prompt?.kind === "password" ? "密码" : row.prompt?.kind === "totp" ? "MFA 验证码" : "邮箱验证码"}</button><button type="button" className="text-action" onClick={() => void run(`accounts/${row.id}/cancel`, {}, "已停止该账号的登录任务")}>停止</button></div>)}</div>}
     <div className="team-list-heading"><h3>团队与管理账号 <small>{data.total} 条</small></h3><span>当前 CDK 工作区 · Asia/Shanghai</span></div>
     <div className="team-filters"><label className="team-search"><Search size={16} aria-hidden="true" /><input type="search" aria-label="搜索团队或管理邮箱" placeholder="搜索团队名称、管理邮箱" value={filters.search} onChange={(event) => changeFilters({ search: event.target.value })} /></label><select aria-label="团队状态" value={filters.status} onChange={(event) => changeFilters({ status: event.target.value })}><option value="all">全部状态</option><option value="ready">已连接</option><option value="readonly">仅查看</option><option value="auth_expired">需重新登录</option><option value="failed">同步失败</option><option value="no_team">未发现团队</option><option value="interrupted">已中断</option></select><select aria-label="团队席位" value={filters.seats} onChange={(event) => changeFilters({ seats: event.target.value })}><option value="all">全部标准席位</option><option value="available">有可用席位</option><option value="full">席位已满</option></select><label className="team-check-filter"><input type="checkbox" checked={filters.expiring} onChange={(event) => changeFilters({ expiring: event.target.checked })} />7 天内到期</label><button type="button" className="secondary-button" disabled={busy || !stats.accounts || Boolean(stats.active)} onClick={() => void run("sync", {}, "已排队同步全部管理账号")}><RefreshCw size={15} />同步全部</button><button type="button" className="icon-button" aria-label="刷新团队列表" onClick={() => void refresh()}><RefreshCw size={16} /></button></div>
-    <div className="table-frame team-table-frame"><table className="team-table"><thead><tr><th>团队空间</th><th>管理账号</th><th>标准席位</th><th>高级席位</th><th>待接受邀请</th><th>到期 / 续费时间</th><th>状态</th><th>操作</th></tr></thead><tbody>{data.rows.map((row) => <tr key={`${row.kind}:${row.id}`}><td><div className="team-identity"><span className="team-avatar">{row.kind === "team" ? row.name.slice(0, 1) : <Users size={17} />}</span><div><strong>{row.name}</strong><small>{row.kind === "team" ? `${row.planType || "Business"}${row.subscription?.billingPeriod ? ` · ${{ month: "月付", monthly: "月付", year: "年付", annual: "年付" }[row.subscription.billingPeriod] || row.subscription.billingPeriod}` : ""}` : row.message || "导入后识别可访问的团队"}</small></div></div></td><td><span className="team-email">{row.email}</span><small className="team-account-role"><ShieldCheck size={12} />{row.capabilities?.roleLabel || "身份待确认"}{row.accounts?.length > 1 && ` · 另有 ${row.accounts.length - 1} 个账号`}</small></td><td><SeatValue pool={row.subscription?.pools.default} /></td><td><SeatValue pool={row.subscription?.pools.prolite} /></td><td><span className={`team-invite-count ${row.pendingInvites ? "has-pending" : ""}`}>{row.pendingInvites ?? "—"}</span></td><td><span className="team-date">{time(row.subscription?.event?.at, true)}</span><small className={row.subscription?.event?.kind === "trial" || row.subscription?.event?.kind === "expiry" ? "team-amber" : ""}>{row.subscription?.event?.label || "等待识别订阅"}{row.subscription?.willRenew === true && " · 自动续费"}</small>{row.subscriptionStale && <small className="team-amber">历史快照</small>}</td><td><Status row={row} />{row.stale && row.checkedAt && <small className="team-amber">部分数据待同步</small>}</td><td><div className="team-row-actions">{row.kind === "team" && <button type="button" className="text-action" onClick={() => setSelected({ id: row.id, accountId: row.accountId })}>{row.status === "ready" ? "管理" : "查看快照"}<ChevronRight size={14} /></button>}{!["running", "queued", "waiting_input"].includes(row.status) && <><button type="button" className="text-action" disabled={busy || row.busy} onClick={() => void run("sync", { ids: [row.accountId] }, "已排队重新识别团队")}>重新识别</button><button type="button" className="text-action" onClick={() => setUpdating({ id: row.accountId, email: row.email })}>更新登录</button></>}{["queued", "running"].includes(row.status) && <button type="button" className="text-action" onClick={() => void run(`accounts/${row.accountId}/cancel`, {}, "任务已停止")}>停止</button>}<button type="button" className="text-action team-danger" aria-label={`删除 ${row.kind === "team" ? row.name : row.email} 的管理记录`} disabled={busy || row.canDelete === false} title={row.canDelete === false ? "请先停止任务或等待完成" : undefined} onClick={() => setDeleting(row)}><Trash2 size={13} />删除记录</button></div></td></tr>)}</tbody></table>{!data.rows.length && <div className="team-empty"><Users size={30} /><h3>{!loaded ? "正在读取团队" : filters.search || filters.status !== "all" || filters.seats !== "all" || filters.expiring ? "没有匹配的团队" : "导入管理账号，开始管理团队"}</h3><p>{!loaded ? "请稍候" : "可从已有账号授权中选择，或使用相同格式导入账号资料。"}</p>{loaded && <button type="button" className="secondary-button" onClick={() => filters.search || filters.status !== "all" || filters.seats !== "all" || filters.expiring ? (setFilters(initialFilters), setPage(1)) : setImporting(true)}>{filters.search || filters.status !== "all" || filters.seats !== "all" || filters.expiring ? "清除筛选" : "导入账号"}</button>}</div>}</div>
+    <div className="table-frame team-table-frame"><table className="team-table"><thead><tr><th>团队空间</th><th>管理账号</th><th>标准席位</th><th>高级席位</th><th>待接受邀请</th><th>到期 / 续费时间</th><th>状态</th><th>操作</th></tr></thead><tbody>{data.rows.map((row) => <tr key={`${row.kind}:${row.id}`}><td><div className="team-identity"><span className="team-avatar">{row.kind === "team" ? row.name.slice(0, 1) : <Users size={17} />}</span><div><strong>{row.name}</strong><small>{row.kind === "team" ? `${row.planType || "Business"}${row.subscription?.billingPeriod ? ` · ${{ month: "月付", monthly: "月付", year: "年付", annual: "年付" }[row.subscription.billingPeriod] || row.subscription.billingPeriod}` : ""}` : row.message || "导入后识别可访问的团队"}</small></div></div></td><td><span className="team-email">{row.displayEmail || row.email}</span>{row.transferChain?.length > 1 && <small className="team-transfer-chain">所有权：{row.transferChain.join(" -> ")}</small>}<small className="team-account-role"><ShieldCheck size={12} />{row.capabilities?.roleLabel || "身份待确认"}{row.accounts?.length > 1 && ` · 另有 ${row.accounts.length - 1} 个账号`}</small></td><td><SeatValue pool={row.subscription?.pools.default} /></td><td><SeatValue pool={row.subscription?.pools.prolite} /></td><td><span className={`team-invite-count ${row.pendingInvites ? "has-pending" : ""}`}>{row.pendingInvites ?? "—"}</span></td><td><span className="team-date">{time(row.subscription?.event?.at, true)}</span><small className={row.subscription?.event?.kind === "trial" || row.subscription?.event?.kind === "expiry" ? "team-amber" : ""}>{row.subscription?.event?.label || "等待识别订阅"}{row.subscription?.willRenew === true && " · 自动续费"}</small>{row.subscriptionStale && <small className="team-amber">历史快照</small>}</td><td><Status row={row} />{row.stale && row.checkedAt && <small className="team-amber">部分数据待同步</small>}</td><td><div className="team-row-actions">{row.kind === "team" && <button type="button" className="text-action" onClick={() => setSelected({ id: row.id, accountId: row.accountId })}>{row.status === "ready" ? "管理" : "查看快照"}<ChevronRight size={14} /></button>}{!["running", "queued", "waiting_input"].includes(row.status) && <><button type="button" className="text-action" disabled={busy || row.busy} onClick={() => void run("sync", { ids: [row.accountId] }, "已排队重新识别团队")}>重新识别</button><button type="button" className="text-action" onClick={() => setUpdating({ id: row.accountId, email: row.email })}>更新登录</button></>}{["queued", "running"].includes(row.status) && <button type="button" className="text-action" onClick={() => void run(`accounts/${row.accountId}/cancel`, {}, "任务已停止")}>停止</button>}<button type="button" className="text-action team-danger" aria-label={`删除 ${row.kind === "team" ? row.name : row.email} 的管理记录`} disabled={busy || row.canDelete === false} title={row.canDelete === false ? "请先停止任务或等待完成" : undefined} onClick={() => setDeleting(row)}><Trash2 size={13} />删除记录</button></div></td></tr>)}</tbody></table>{!data.rows.length && <div className="team-empty"><Users size={30} /><h3>{!loaded ? "正在读取团队" : filters.search || filters.status !== "all" || filters.seats !== "all" || filters.expiring ? "没有匹配的团队" : "导入管理账号，开始管理团队"}</h3><p>{!loaded ? "请稍候" : "可从已有账号授权中选择，或使用相同格式导入账号资料。"}</p>{loaded && <button type="button" className="secondary-button" onClick={() => filters.search || filters.status !== "all" || filters.seats !== "all" || filters.expiring ? (setFilters(initialFilters), setPage(1)) : setImporting(true)}>{filters.search || filters.status !== "all" || filters.seats !== "all" || filters.expiring ? "清除筛选" : "导入账号"}</button>}</div>}</div>
     <Pager page={data.page} pages={data.pages} total={data.total} onPage={setPage} />
     <p className="team-footnote"><CircleAlert size={14} />待接受邀请单独统计；移除成员后重新同步使用量，购买席位数量保持不变。</p>
     {selected && <TeamManage api={api} selected={selected} revision={revision} onClose={() => setSelected(null)} onChanged={changed} onUpdate={setUpdating} onDelete={setDeleting} />}
@@ -116,7 +116,7 @@ function TeamDeleteRecord({ api, record, onClose, onDeleted }) {
 function TeamManage({ api, selected, revision, onClose, onChanged, onUpdate, onDelete }) {
   const [accountId, setAccountId] = useState(selected.accountId), [tab, setTab] = useState("members"), [search, setSearch] = useState(""), [page, setPage] = useState(1);
   const [data, setData] = useState(null), [error, setError] = useState(""), [busy, setBusy] = useState(false), [invite, setInvite] = useState(false), [removing, setRemoving] = useState(null), [roleChange, setRoleChange] = useState(null);
-  const [cancelingInvite, setCancelingInvite] = useState(null);
+  const [cancelingInvite, setCancelingInvite] = useState(null), [transferring, setTransferring] = useState(false);
   const detailSequence = useRef(0);
   const loadDetail = useCallback(async (overrides = {}) => {
     const ticket = ++detailSequence.current;
@@ -129,11 +129,13 @@ function TeamManage({ api, selected, revision, onClose, onChanged, onUpdate, onD
     setBusy(true);
     let syncFailure;
     try {
+      const nextAccountId = result?.ownershipTransferred ? result.targetAccountId : accountId;
+      if (nextAccountId && nextAccountId !== accountId) { setAccountId(nextAccountId); setData(null); setPage(1); setSearch(""); }
       if (result?.verifying || Object.keys(result?.refreshErrors || {}).length) {
-        try { await api("sync", { ids: [accountId] }); } catch (failure) { syncFailure = failure; }
+        try { await api("sync", { ids: [nextAccountId] }); } catch (failure) { syncFailure = failure; }
       }
       await onChanged(message);
-      await loadDetail(nextTab ? { tab: nextTab, search: "", page: 1 } : {});
+      await loadDetail({ ...(nextTab ? { tab: nextTab, search: "", page: 1 } : {}), ...(nextAccountId ? { accountId: nextAccountId } : {}) });
       if (syncFailure) throw syncFailure;
     } catch (failure) { if (!isAbort(failure)) setError(`操作已提交，自动刷新失败：${failure.message}`); }
     finally { setBusy(false); }
@@ -144,13 +146,13 @@ function TeamManage({ api, selected, revision, onClose, onChanged, onUpdate, onD
   return <div className="team-drawer-shell"><Drawer wide title={team?.name || "团队管理"} onClose={onClose}>
     {error && <p className="dialog-error" role="alert">{error}</p>}
     {!team ? <div className="team-empty"><LoaderCircle className="spin" size={24} /><p>正在读取团队信息</p></div> : <>
-      <div className="team-manage-account"><label>管理账号<select aria-label="选择团队管理账号" value={accountId} onChange={(event) => void switchAccount(event.target.value)} disabled={busy || team.busy}>{team.accounts.map((row) => <option key={row.id} value={row.id}>{row.email} · {row.roleLabel}</option>)}</select></label><Status row={team} /></div>
+      <div className="team-manage-account"><label>管理账号<select aria-label="选择团队管理账号" value={accountId} onChange={(event) => void switchAccount(event.target.value)} disabled={busy || team.busy}>{team.accounts.map((row) => <option key={row.id} value={row.id}>{row.email} · {row.roleLabel}</option>)}</select></label><div className="team-manage-account-actions"><Status row={team} />{team.capabilities.canChangeRoles && <button type="button" className="secondary-button" disabled={busy || team.busy} onClick={() => setTransferring(true)}>一键转让</button>}</div></div>
       {team.status !== "ready" && <div className="team-attention"><CircleAlert size={16} /><span>{team.message || "当前展示历史快照，请重新识别或更新登录。"}</span><button type="button" className="text-action" onClick={() => onUpdate({ id: accountId, email: team.email })}>更新登录</button></div>}
       {Object.keys(team.errors).length > 0 && <div className="team-section-errors" role="status">{Object.entries(team.errors).map(([key, value]) => <p key={key}>{{ members: "成员", invites: "待接受邀请", subscription: "订阅与席位", settings: "团队设置", policy: "邀请策略", refresh: "操作后同步" }[key] || key}：{value.message}</p>)}</div>}
       <div className="team-seat-panels">{[["default", "标准席位"], ["prolite", "高级席位"]].map(([key, label]) => { const pool = team.subscription?.pools[key]; return <section key={key}><h3>{label}<Users size={15} /></h3><strong>{pool?.purchased ?? "—"}<small> 个席位</small></strong><div><span>已使用<b>{pool?.used ?? "—"}</b></span><span>当前可用<b className="team-blue">{pool?.available ?? "—"}</b></span></div></section>; })}</div>
       <div className="team-subscription-line"><CalendarDays size={15} /><span>{team.subscription?.event?.label || "订阅时间未知"}：{time(team.subscription?.event?.at)}</span><span>{team.subscription?.willRenew === true ? "自动续费已开启" : team.subscription?.willRenew === false ? "未开启自动续费" : "续费状态未知"}</span></div>
       <div className="team-detail-tabs" aria-label="团队管理视图">{[["members", "现有成员", team.membersTotal], ["invites", "待接受邀请", team.pendingInvites], ["logs", "操作记录", team.logs.length]].map(([key, label, count]) => <button type="button" key={key} aria-pressed={tab === key} onClick={() => { setTab(key); setPage(1); setSearch(""); }}>{label}<small>{count ?? "—"}</small></button>)}</div>
-      {tab === "logs" ? <div className="team-logs"><p className="team-muted">仅记录本工作台发起的操作。</p>{team.logs.length ? team.logs.map((row) => <div key={row.id}><Clock3 size={15} /><div><strong>{{ sync: "同步团队", invite: "邀请成员", remove: "移除成员", role: "修改成员角色", "cancel-invite": "取消邀请" }[row.action] || row.action}</strong><p>{row.message}</p><small>{time(row.at)} · {row.status === "success" ? "已完成" : row.status === "partial" ? "部分完成" : row.status === "unknown" ? "待核对" : "未完成"}</small></div></div>) : <p className="team-empty">暂无操作记录</p>}</div> : <>
+      {tab === "logs" ? <div className="team-logs"><p className="team-muted">仅记录本工作台发起的操作。</p>{team.logs.length ? team.logs.map((row) => <div key={row.id}><Clock3 size={15} /><div><strong>{{ sync: "同步团队", invite: "邀请成员", remove: "移除成员", role: "修改成员角色", transfer: "转让 Team 空间", "cancel-invite": "取消邀请" }[row.action] || row.action}</strong><p>{row.message}</p><small>{time(row.at)} · {row.status === "success" ? "已完成" : row.status === "partial" ? "部分完成" : row.status === "unknown" ? "待核对" : "未完成"}</small></div></div>) : <p className="team-empty">暂无操作记录</p>}</div> : <>
         <div className="team-member-toolbar"><label className="team-search"><Search size={15} aria-hidden="true" /><input type="search" aria-label="搜索团队成员" placeholder={tab === "members" ? "搜索成员邮箱、姓名" : "搜索被邀请邮箱"} value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} /></label><button type="button" className="primary-button" disabled={!team.capabilities.canInvite || team.status !== "ready" || team.busy || busy} title={team.capabilities.inviteReason || "邀请成员"} onClick={() => setInvite(true)}><Plus size={15} />邀请成员</button></div>
         <table className="team-member-table"><thead><tr><th>{tab === "members" ? "成员" : "被邀请邮箱"}</th><th>角色</th><th>席位</th><th>{tab === "members" ? "加入日期" : "邀请时间"}</th><th>{tab === "members" ? "操作" : "状态"}</th>{tab === "invites" && <th>操作</th>}</tr></thead><tbody>{data.items.map((row) => <tr key={row.id || row.email}><td><div className="team-member-name">{tab === "members" && <span className="team-member-avatar">{(row.name || row.email).slice(0, 1).toUpperCase()}</span>}<div><strong>{tab === "members" ? row.name || "未设置姓名" : row.email}{row.id === team.capabilities.currentMemberId && <small>（当前账号）</small>}</strong>{tab === "members" && <small>{row.email}</small>}</div></div></td><td>{tab === "members" && row.roleChoices?.length > 0 ? <select className="team-role-select" aria-label={`修改 ${row.email} 的角色`} value={row.role} disabled={team.busy || busy || team.status !== "ready"} onChange={(event) => setRoleChange({ member: row, role: event.target.value })}><option value={row.role}>{row.roleLabel}</option>{row.roleChoices.map((role) => <option key={role} value={role}>{role === "account-owner" ? "设为所有者" : "改为普通成员"}</option>)}</select> : row.roleLabel || ({ "standard-user": "成员", "account-owner": "所有者", "account-admin": "管理员" })[row.role] || "未识别角色"}</td><td>{seatName(row.seatType)}</td><td className="team-date">{time(tab === "members" ? row.joinedAt : row.createdAt, true)}</td><td>{tab === "invites" ? <span className="team-muted">待接受</span> : row.canRemove ? <button type="button" className="text-action team-danger" disabled={team.status !== "ready" || team.busy || busy} onClick={() => setRemoving(row)}>移除</button> : <span className="team-muted">{row.scimManaged ? "目录管理" : row.id === team.capabilities.currentMemberId || row.role === "account-owner" ? "受保护" : "无操作权限"}</span>}</td>{tab === "invites" && <td>{row.canCancel ? <button type="button" className="text-action team-danger" aria-label={`取消 ${row.email} 的邀请`} disabled={busy || team.busy || team.status !== "ready"} onClick={() => setCancelingInvite(row)}>取消邀请</button> : <span className="team-muted">{row.scimManaged ? "目录管理" : "无操作权限"}</span>}</td>}</tr>)}</tbody></table>
         {!data.items.length && <div className="team-empty"><Mail size={26} /><h3>{search ? "没有匹配的记录" : tab === "members" ? "暂无可用成员数据" : "暂无待接受邀请"}</h3></div>}
@@ -162,8 +164,73 @@ function TeamManage({ api, selected, revision, onClose, onChanged, onUpdate, onD
       {roleChange && <TeamRoleChange api={api} team={team} member={roleChange.member} role={roleChange.role} onClose={() => setRoleChange(null)} onChanged={mutationChanged} />}
       {removing && <TeamRemove api={api} team={team} member={removing} onClose={() => setRemoving(null)} onChanged={mutationChanged} />}
       {cancelingInvite && <TeamCancelInvite api={api} team={team} invitation={cancelingInvite} onClose={() => setCancelingInvite(null)} onChanged={mutationChanged} />}
+       {transferring && <TeamTransfer api={api} team={team} onClose={() => setTransferring(false)} onChanged={mutationChanged} />}
     </>}
   </Drawer></div>;
+}
+
+function TeamTransfer({ api, team, onClose, onChanged }) {
+  const [accounts, setAccounts] = useState(team.accounts), [targetId, setTargetId] = useState(""), [preview, setPreview] = useState(null);
+  const [error, setError] = useState(""), [busy, setBusy] = useState(false), [importing, setImporting] = useState(false), [importedStatus, setImportedStatus] = useState("");
+  const key = useRef(requestKey());
+  const currentId = team.accountId;
+  const target = accounts.find((row) => row.id === targetId);
+  useEffect(() => {
+    let active = true;
+    void api(`${team.id}/transfer-accounts`).then((value) => { if (active) setAccounts(value.accounts || team.accounts); }).catch((failure) => { if (active && !isAbort(failure)) setError(failure.message); });
+    return () => { active = false; };
+  }, [api, team.id, team.accounts]);
+  useEffect(() => { setAccounts((current) => { const next = new Map(current.map((row) => [row.id, row])); for (const row of team.accounts) next.set(row.id, row); return [...next.values()]; }); }, [team.accounts]);
+  useEffect(() => {
+    if (!targetId) return undefined;
+    let active = true;
+    const refresh = async () => {
+      try {
+        const state = await api("state");
+        const row = state.rows.find((item) => item.kind === "team" && item.id === team.id);
+        const account = state.rows.find((item) => item.kind === "account" && item.accountId === targetId);
+        if (!active) return;
+        if (row?.accounts) setAccounts(row.accounts);
+        setImportedStatus(account ? `${account.email}：${STATES[account.status] || account.status}` : "");
+      } catch (failure) { if (active && !isAbort(failure)) setError(failure.message); }
+    };
+    void refresh(); const timer = setInterval(refresh, 1800);
+    return () => { active = false; clearInterval(timer); };
+  }, [api, team.id, targetId]);
+  const check = async () => {
+    if (!targetId || busy) return;
+    setBusy(true); setError(""); setPreview(null);
+    try { setPreview(await api(`${team.id}/transfer-preview`, { currentAccountId: currentId, targetAccountId: targetId })); }
+    catch (failure) { if (!isAbort(failure)) setError(failure.message); }
+    finally { setBusy(false); }
+  };
+  const transfer = async () => {
+    if (!preview?.canTransfer || busy) return;
+    setBusy(true); setError("");
+    try {
+      const result = await api(`${team.id}/transfer`, { currentAccountId: currentId, targetAccountId: targetId, requestKey: key.current });
+      if (result.verifying || result.status?.endsWith("unknown")) {
+        setPreview({ ...preview, canTransfer: false, reason: result.message || "转让请求已提交，等待重新核对", errors: [result.message || "转让请求已提交，等待重新核对"] });
+        await onChanged(result.ownershipTransferred ? "所有权已转移，原账号移除结果待确认" : "转让结果待确认，请稍后重新检查", result);
+        if (result.ownershipTransferred) onClose();
+      } else { await onChanged("Team 所有权已转移，原账号已移除", result); onClose(); }
+    } catch (failure) { if (!isAbort(failure)) setError(failure.message); }
+    finally { setBusy(false); }
+  };
+  const onImported = (ids = []) => { const id = ids[0]; if (id) { setTargetId(id); setPreview(null); setImportedStatus("账号已导入，等待登录和 Team 识别"); } setImporting(false); };
+  if (importing) return <TeamImport api={api} onClose={() => setImporting(false)} onChanged={async () => {}} onImported={onImported} />;
+  return <TeamDialog title="一键转让 Team 空间" description={team.name} onClose={onClose} busy={busy} className="team-transfer-dialog">
+    <div className="team-dialog-body">
+      <p>当前管理账号：<strong>{team.email}</strong></p>
+      <label className="team-field">选择新的管理账号<select aria-label="选择新的 Team 管理账号" value={targetId} disabled={busy} onChange={(event) => { setTargetId(event.target.value); setPreview(null); setError(""); }}><option value="">请选择已导入账号</option>{accounts.filter((row) => row.id !== currentId).map((row) => <option key={row.id} value={row.id}>{row.email} · {row.roleLabel}{row.linked === false ? " · 未识别当前 Team" : ""}</option>)}</select></label>
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => setImporting(true)}>导入新账号</button>
+      {importedStatus && <p className="team-muted" role="status">{importedStatus}</p>}
+      {target && <p className="team-muted">将使用 {target.email} 的已保存会话检查当前 Team。新账号必须已经是当前 Team 的所有者；普通成员和管理员会停止流程。</p>}
+      {preview && <div className={`team-transfer-preview ${preview.canTransfer ? "ready" : "blocked"}`}><strong>{preview.canTransfer ? "可以转让" : "暂不能转让"}</strong><p>{preview.reason || "新账号已确认是当前 Team 所有者"}</p>{preview.current && <span>原账号：{preview.current.email} · {inviteRoleLabels[preview.current.role] || preview.current.role}</span>}{preview.target && <span>新账号：{preview.target.email} · {inviteRoleLabels[preview.target.role] || preview.target.role}</span>}{preview.owners !== undefined && <span>当前所有者：{preview.owners} 位</span>}{preview.transferChain?.length > 1 && <span>已有链路：{preview.transferChain.join(" -> ")}</span>}</div>}
+      {error && <p className="dialog-error" role="alert">{error}</p>}
+    </div>
+    <footer className="team-dialog-footer"><button type="button" className="secondary-button" disabled={busy} onClick={onClose}>取消</button><button type="button" className="secondary-button" disabled={busy || !targetId} onClick={() => void check()}>{busy ? <LoaderCircle className="spin" size={15} /> : <ShieldCheck size={15} />}检查转让条件</button><button type="button" className="team-delete-button" disabled={busy || !preview?.canTransfer} onClick={() => void transfer()}>{busy ? <LoaderCircle className="spin" size={15} /> : null}确认转让并移除原账号</button></footer>
+  </TeamDialog>;
 }
 
 function TeamInvite({ api, team, onClose, onChanged }) {
@@ -249,7 +316,7 @@ function TeamRemove({ api, team, member, onClose, onChanged }) {
   return <TeamDialog title="移除团队成员" description={team.name} onClose={onClose} busy={busy} className="team-remove-dialog"><div className="team-dialog-body"><p>确认移除以下成员？完成后，对方将失去此团队的访问权限。</p><div className="team-remove-target"><Users size={22} /><div><strong>{member.name || "团队成员"}</strong><span>{member.email}</span></div></div><p className="team-muted">购买席位数量保持不变，操作后重新同步成员与可用席位。</p>{error && <p className="dialog-error" role="alert">{error}</p>}</div><footer className="team-dialog-footer"><button type="button" className="secondary-button" onClick={onClose} disabled={busy} autoFocus>取消</button><button type="button" className="team-delete-button" disabled={busy} onClick={() => void remove()}>{busy ? <LoaderCircle size={15} className="spin" /> : <Trash2 size={15} />}确认移除</button></footer></TeamDialog>;
 }
 
-function TeamImport({ api, account, onClose, onChanged }) {
+function TeamImport({ api, account, onClose, onChanged, onImported }) {
   const [tab, setTab] = useState(account ? "paste" : "sources"), [sources, setSources] = useState([]), [selected, setSelected] = useState(new Set());
   const [raw, setRaw] = useState(account ? JSON.stringify({ email: account.email, credentials: { password: "", totpSecret: "", mailApiUrl: "" } }, null, 2) : "");
   const [updateExisting, setUpdateExisting] = useState(Boolean(account)), [mode, setMode] = useState("keep"), [proxy, setProxy] = useState(readWorkspaceProxyPoolText);
@@ -263,7 +330,7 @@ function TeamImport({ api, account, onClose, onChanged }) {
       if (!preview) {
         const body = { ...(tab === "sources" ? { sourceIds: [...selected] } : { text: raw }), updateExisting, forceLogin: Boolean(account), ...await prepareProxyNetworkOptions(mode, proxy) };
         const value = await api("import/preview", body); request.current = { ...body, digest: value.digest }; setPreview(value);
-      } else { await api("import", { ...request.current, requestKey: key.current }); await onChanged(account ? "已更新账号资料并排队登录" : "账号已导入，正在排队登录与识别团队"); onClose(); }
+      } else { const result = await api("import", { ...request.current, requestKey: key.current }); await onImported?.(result.accounts?.map((row) => row.id) || []); await onChanged(account ? "已更新账号资料并排队登录" : "账号已导入，正在排队登录与识别团队"); onClose(); }
     } catch (failure) { if (!isAbort(failure)) setError(failure.message); }
     finally { setBusy(false); }
   };

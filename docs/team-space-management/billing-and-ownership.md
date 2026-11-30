@@ -41,7 +41,17 @@
 
 修改当前账号的角色后立即收回相应管理能力。移除账号1时只移除它与当前团队的关联，账号1的凭据、已收费记录及其他团队保留；账号2与团队记录继续保留。
 
+## 一键转让当前 Team 空间
+
+Team 管理抽屉支持 **一键转让** 当前打开的 Team 空间。新管理账号可以从当前 CDK 已导入账号中选择，也可以现场导入；已有账号不会重复扣次。新账号必须已经属于当前 Team 并且已经是所有者，普通成员、管理员、待接受邀请或不属于当前 Team 的账号会停止流程，不自动提升角色。
+
+转让使用新账号的会话先重新读取当前 Team，再将原管理账号降为普通成员，读取确认角色变化后移除原账号，并再次读取确认移除结果。请求超时或返回不完整时只读取核对，不重复提交角色修改或移除；降级已确认但移除结果不明时保留待确认状态。
+
+Team 列表原记录保持稳定，转让历史按 Team 单独保存并展示为 `1@qq.com -> 2@qq.com`。同一个账号可以成为多个 Team 的管理账号，各 Team 的链路互不合并；同一 Team 再次转让时继续追加链路，例如 `1@qq.com -> 2@qq.com -> 3@qq.com`。原账号的其他 Team、账号凭据、本地授权和已扣次数保留。
+
 ## 接口与验证
+
+一键转让使用 `GET /api/teams/{id}/transfer-accounts` 读取当前 CDK 的已导入账号，使用 `POST /api/teams/{id}/transfer-preview` 做无写入预检查，使用 `POST /api/teams/{id}/transfer` 执行降级、核对、移除和本地链路记录。
 
 新增角色接口：`POST /api/teams/{id}/role`，请求字段为 `accountId`、`memberId`、`memberEmail`、`previousRole`、`role` 和 `requestKey`。支持 `role: account-owner` 或 `role: standard-user`。
 

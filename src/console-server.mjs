@@ -1088,6 +1088,8 @@ async function handleTeamApi(req, res, url) {
   const route = url.pathname.slice("/api/teams/".length);
   if (req.method === "GET" && route === "sources") { sendJson(res, 200, teamWorkspace.sources()); return; }
   if (req.method === "GET" && route === "state") { sendJson(res, 200, teamWorkspace.query()); return; }
+  const transferAccountsMatch = /^([a-zA-Z0-9-]+)\/transfer-accounts$/.exec(route);
+  if (req.method === "GET" && transferAccountsMatch) { sendJson(res, 200, teamWorkspace.transferAccounts(transferAccountsMatch[1])); return; }
   if (req.method !== "POST") throw httpError(405, "请求方法不支持");
   const body = await readJson(req), actor = req.actorId || options.cdkId;
   if (route === "query") { sendJson(res, 200, teamWorkspace.query(body)); return; }
@@ -1102,11 +1104,13 @@ async function handleTeamApi(req, res, url) {
       : action === "input" ? teamWorkspace.input(id, body) : await teamWorkspace.cancel(id);
     sendJson(res, 200, result); return;
   }
-  const teamMatch = /^([a-zA-Z0-9-]+)\/(query|select-account|invite-preview|invite|remove|role|cancel-invite)$/.exec(route);
+  const teamMatch = /^([a-zA-Z0-9-]+)\/(query|select-account|transfer-preview|transfer|invite-preview|invite|remove|role|cancel-invite)$/.exec(route);
   if (!teamMatch) throw httpError(404, "团队接口不存在");
   const [, id, action] = teamMatch;
   const result = action === "query" ? teamWorkspace.detail(id, body)
     : action === "select-account" ? await teamWorkspace.selectAccount(id, body.accountId, actor)
+    : action === "transfer-preview" ? await teamWorkspace.transferPreview(id, body)
+    : action === "transfer" ? await teamWorkspace.transfer(id, body, actor)
     : action === "invite-preview" ? teamWorkspace.invitePreview(id, body)
     : await teamWorkspace.mutate(id, body, actor, action);
   sendJson(res, 200, result);
