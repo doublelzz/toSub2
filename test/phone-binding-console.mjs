@@ -68,13 +68,14 @@ try {
   await jobWhen(job => job.status === "email_otp");
   assert.equal((await post(`/${id}/input`, { action: "email_otp", value: "123456" })).status, 200);
   let job = await jobWhen(job => job.status === "phone_skipped");
+  assert.deepEqual(job.authorizationProgress.steps.map(step => step.state), ["completed", "completed", "waiting", "pending"], "manual phone continuation displays only observed completed steps");
   assert.equal(job.canDownload, false);
   assert.equal(job.canCheckAccountInsights, true);
   assert.equal(job.accountInsights.quota.windows[0].remainingPercent, 75);
   assert.equal(job.accountInsights.subscription.planType, "plus");
   assert.equal(job.accountInsights.resetCredits.availableCount, 1);
   assert.deepEqual(await fetchJson(`${backendUrl}/__phone-requests`), { send: 0, validate: 0 });
-  assert.equal((await post(`/${id}/sms-number`, { providerId: "lubansms", config: { apiKey: "synthetic" } })).status, 409);
+  assert.equal((await post(`/${id}/sms-number`, { providerId: "luban", config: { apiKey: "synthetic" } })).status, 409);
   assert.equal((await post(`/${id}/input`, { action: "phone", value: "+60123456789" })).status, 409);
   assert.equal((await fetch(`${base}/api/jobs/${id}/download`, { headers })).status, 409);
   const disabled = await getJobs({ phoneBinding: "disabled" });

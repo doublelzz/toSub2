@@ -286,6 +286,23 @@ input[type="checkbox"] { accent-color: var(--green); width: 15px; height: 15px; 
 .detail-dates dd { margin: 0; font-variant-numeric: tabular-nums; }
 .detail-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .detail-section .inline-entry { flex-wrap: wrap; }
+.authorization-steps { list-style: none; padding: 0; margin: 18px 0 0; }
+.authorization-step { display: flex; gap: 12px; padding: 0 0 20px; }
+.authorization-step:last-child { padding-bottom: 0; }
+.authorization-step-icon { position: relative; display: flex; flex: 0 0 22px; justify-content: center; padding-top: 2px; color: var(--muted); }
+.authorization-step:not(:last-child) .authorization-step-icon::after { content: ""; position: absolute; top: 24px; bottom: 4px; left: 10px; width: 1px; background: var(--line); }
+.authorization-step-body { flex: 1; min-width: 0; }
+.authorization-step-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; font-size: 13px; }
+.authorization-step-heading strong { color: var(--ink); font-weight: 500; }
+.authorization-step-heading > span { color: var(--muted); font-size: 12px; }
+.authorization-step-description { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.authorization-step-input:empty { display: none; }
+.authorization-step-input .inline-entry { margin-top: 12px; }
+.step-completed .authorization-step-icon, .step-completed .authorization-step-heading > span { color: var(--success); }
+.step-running .authorization-step-icon, .step-running .authorization-step-heading > span { color: var(--green-strong); }
+.step-waiting .authorization-step-icon, .step-warning .authorization-step-icon, .step-waiting .authorization-step-heading > span, .step-warning .authorization-step-heading > span { color: var(--amber); }
+.step-failed .authorization-step-icon, .step-failed .authorization-step-heading > span { color: var(--danger); }
+@media (prefers-reduced-motion: reduce) { .authorization-steps .spin { animation: none; } }
 .detail-section .compact-input { width: min(280px, 100%); }
 .detail-section .account-insights { grid-template-columns: 1fr; gap: 16px; }
 .log-panel { background: var(--log-bg); color: var(--ink); border-radius: 8px; border: 1px solid var(--line); }

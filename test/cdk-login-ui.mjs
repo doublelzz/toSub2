@@ -40,20 +40,29 @@ const click = (text) => act(async () => { const button = [...container.querySele
 const mount = () => act(async () => root.render(React.createElement(CdkGate, { key: ++generation }, (session) => React.createElement("button", { onClick: session.logout }, "退出登录"))));
 try {
   window.localStorage.setItem("tosub2.remembered-cdk-v1", "old-plaintext-secret"); window.localStorage.setItem("theme", "dark");
-  await mount(); assert.equal(window.localStorage.getItem("tosub2.remembered-cdk-v1"), null); assert.equal(window.localStorage.getItem("theme"), "dark");
-  assert.equal(container.querySelector('input[type="password"]').value, ""); assert.equal(container.querySelector('input[type="checkbox"]'), null);
+  await mount(); assert.equal(window.localStorage.getItem("tosub2.remembered-cdk-v1"), "old-plaintext-secret"); assert.equal(window.localStorage.getItem("theme"), "dark");
+  assert.equal(container.querySelector('input[type="password"]').value, "old-plaintext-secret"); assert.equal(container.querySelector('input[type="checkbox"]').checked, true);
   failLogin = true; await input('input[type="password"]', "invalid"); await submit(); assert.ok(container.querySelector('[role="alert"]')); failLogin = false;
+  assert.equal(window.localStorage.getItem("tosub2.remembered-cdk-v1"), "old-plaintext-secret", "failed CDK validation cannot replace the remembered key");
   await input('input[type="password"]', " unbound-cdk "); await submit(); assert.ok(container.textContent.includes("绑定邮箱")); assert.equal(hydrated.length, 0, "partial authentication never mounts workspace");
-  assert.equal(container.querySelector('input[type="password"]'), null); assert.equal(window.localStorage.getItem("tosub2.remembered-cdk-v1"), null);
+  assert.equal(container.querySelector('input[type="password"]'), null); assert.equal(window.localStorage.getItem("tosub2.remembered-cdk-v1"), "unbound-cdk");
   await input('input[type="email"]', "user@example.com"); await submit(); assert.ok(container.querySelector('input[autocomplete="one-time-code"]'));
   assert.ok(container.querySelector('input[type="email"]').disabled); assert.ok([...container.querySelectorAll("button")].find((b) => b.textContent.includes("秒后可重发")).disabled);
   await mount(); assert.ok(container.querySelector('input[autocomplete="one-time-code"]'), "reload resumes challenge");
   await input('input[autocomplete="one-time-code"]', "12x3456"); assert.equal(container.querySelector('input[autocomplete="one-time-code"]').value, "123456");
   failCode = true; await submit(); assert.ok(container.textContent.includes("验证码不正确")); assert.equal(hydrated.length, 0); failCode = false;
   await submit(); assert.equal(hydrated.length, 1); assert.ok(container.textContent.includes("退出登录"));
-  await click("退出登录"); assert.equal(container.querySelector('input[type="password"]').value, "");
+  await click("退出登录"); assert.equal(container.querySelector('input[type="password"]').value, "unbound-cdk");
   await input('input[type="password"]', "bound-cdk"); await submit(); assert.ok(container.textContent.includes("验证登录设备")); assert.ok(container.textContent.includes("ad***@example.com")); assert.equal(container.querySelector('input[type="email"]'), null);
   await click("返回 CDK 登录"); assert.ok(container.querySelector('input[type="password"]'));
+  assert.equal(container.querySelector('input[type="password"]').value, "bound-cdk", "returning from email verification restores the remembered key");
+  await mount(); assert.equal(container.querySelector('input[type="password"]').value, "bound-cdk", "refresh restores the last validated CDK");
+  await act(async () => container.querySelector('input[type="checkbox"]').click());
+  assert.equal(window.localStorage.getItem("tosub2.remembered-cdk-v1"), null, "opting out immediately forgets the key");
+  await mount(); assert.equal(container.querySelector('input[type="password"]').value, ""); assert.equal(container.querySelector('input[type="checkbox"]').checked, false);
+  await input('input[type="password"]', "unremembered-cdk"); await submit();
+  assert.equal(window.localStorage.getItem("tosub2.remembered-cdk-v1"), null, "successful validation respects the opt-out preference");
+  await click("返回 CDK 登录"); assert.equal(container.querySelector('input[type="password"]').value, "");
   assert.equal(calls.filter((c) => c.url === "/api/auth/email/send").length, 1, "renders and reloads never send unsolicited email");
-  console.log("CDK login UI passed (legacy secret removal, email binding/device steps, reload, cooldown, OTP paste/error, workspace gate and logout; synthetic fixtures)");
+  console.log("CDK login UI passed (remembered CDK, failed validation, refresh/logout/cancel restoration, opt-out, email binding/device steps, cooldown, OTP errors and workspace gate; synthetic fixtures)");
 } finally { await act(async () => root.unmount()); dom.window.close(); Object.assign(globalThis, { window: previous.window, document: previous.document, HTMLElement: previous.HTMLElement, fetch: previous.fetch, IS_REACT_ACT_ENVIRONMENT: previous.act }); }

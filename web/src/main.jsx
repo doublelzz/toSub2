@@ -1427,6 +1427,7 @@ function App({ auth }) {
             {!jobs.length && <EmptyState filtered={hasFilters(filters) || emailFilter.length > 0 || Boolean(activeSub2apiAnomalyFilter)} loaded={loaded} onCreate={() => setSingleOpen(true)} onClear={clearFilters} columns={showSub2apiLinks ? 8 : 7} />}
             {jobs.map((job) => <JobRow key={job.id}
                     job={job}
+                    showExecutionLogs={auth.account.role === "admin"}
                     showSub2apiLinks={showSub2apiLinks}
                     sub2apiLink={sub2apiLinksById.get(job.id)}
                     sub2apiLinksLoading={currentSub2apiLinks.loadingIds.includes(job.id)}
@@ -1458,6 +1459,7 @@ function App({ auth }) {
         {expandedJobId && jobs.find((job) => job.id === expandedJobId) && <Drawer title="任务详情" onClose={() => setExpandedJobId(null)} wide>
           {(() => { const job = jobs.find((item) => item.id === expandedJobId); return <JobRow key={job.id} detail
                     job={job}
+                    showExecutionLogs={auth.account.role === "admin"}
                     showSub2apiLinks={showSub2apiLinks}
                     sub2apiLink={sub2apiLinksById.get(job.id)}
                     sub2apiLinksLoading={currentSub2apiLinks.loadingIds.includes(job.id)}
@@ -2193,7 +2195,7 @@ function Sub2ApiLinkSummary({ value, loading, error, detailed = false }) {
   </div>)}{status === "linked" && <small className="sub2api-link-saved-at">{checkedAt ? <>结果更新于：<time dateTime={checkedAt}>{formatInsightDate(checkedAt)}</time></> : incomplete ? "已保存关联关系，详情待更新" : "已保存关联结果"}</small>}{loading && value && <small role="status">正在更新所选关联</small>}{value.refreshError && <small className="sub2api-link-refresh-error">刷新失败，保留上次结果：{value.refreshError}</small>}{status !== "linked" && <small>{value?.message || (status === "unlinked" ? "推送预检时核对远端账号" : "勾选此账号后重新查询")}</small>}</div>;
 }
 
-function JobRow({ prepareSmsProvider, job, token, expanded, onToggleLogs, onError, onPreviewExport, onDownloadNotice, onMfaStarted, onEmailRebind, mfaChangeAvailable, selected, onToggleSelected, selectionSupported, smsProviderAvailable, smsProvider, onUpload, sub2apiUploadAvailable, showSub2apiLinks = false, sub2apiLink, sub2apiLinksLoading, sub2apiLinksError, totpSetupAvailable, passwordAddAvailable, forceReloginAvailable, accountProxyUrl, detail = false }) {
+function JobRow({ prepareSmsProvider, job, token, expanded, onToggleLogs, onError, onPreviewExport, onDownloadNotice, onMfaStarted, onEmailRebind, mfaChangeAvailable, selected, onToggleSelected, selectionSupported, smsProviderAvailable, smsProvider, onUpload, sub2apiUploadAvailable, showSub2apiLinks = false, sub2apiLink, sub2apiLinksLoading, sub2apiLinksError, totpSetupAvailable, passwordAddAvailable, forceReloginAvailable, accountProxyUrl, detail = false, showExecutionLogs = false }) {
   const [value, setValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const canExportSub2Api = job.canExportSub2Api ?? job.canDownload;
@@ -2395,21 +2397,25 @@ function JobRow({ prepareSmsProvider, job, token, expanded, onToggleLogs, onErro
 
   const inputConfig = getInputConfig(job.status, job.currentPhone);
   const terminal = ["completed", "failed", "canceled", "reauth_required", "resume_available", "phone_skipped", "login_ready"].includes(job.status);
+  const progress = job.authorizationProgress || fallbackAuthorizationProgress(job);
+  const prompt = showExecutionLogs ? job.prompt : progress.summary;
+  const ordinaryError = progress.message || (job.lastError && job.status !== "failed" ? "本次操作未完成，请重试" : null);
 
   const stepContent = <>
-        <div className="prompt-line">{job.prompt}</div>
-        {job.lastError && <div className="row-error">{extractResponseMessage(job.lastError)}</div>}
-        {job.autoRepairBlocked && (
+        {(!detail || showExecutionLogs) && <div className="prompt-line">{prompt}</div>}
+        {!showExecutionLogs && ordinaryError && <div className="row-error">{ordinaryError}</div>}
+        {showExecutionLogs && job.lastError && <div className="row-error">{extractResponseMessage(job.lastError)}</div>}
+        {showExecutionLogs && job.autoRepairBlocked && (
           <div className="row-error">号池监控已永久跳过：{extractResponseMessage(job.autoRepairBlockedReason || "账号已不可用")}</div>
         )}
-        {job.totpSetupError && <div className="row-error">2FA：{extractResponseMessage(job.totpSetupError)}</div>}
-        {job.passwordAddError && <div className="row-error">添加密码：{extractResponseMessage(job.passwordAddError)}</div>}
-        {job.mailApiError && job.status === "email_otp" && <div className="mail-error">{job.mailApiError}</div>}
+        {showExecutionLogs && job.totpSetupError && <div className="row-error">2FA：{extractResponseMessage(job.totpSetupError)}</div>}
+        {showExecutionLogs && job.passwordAddError && <div className="row-error">添加密码：{extractResponseMessage(job.passwordAddError)}</div>}
+        {showExecutionLogs && job.mailApiError && job.status === "email_otp" && <div className="mail-error">{job.mailApiError}</div>}
         {job.currentPhone && ["working", "phone", "phone_otp"].includes(job.status) && (
           <div className="phone-target"><Smartphone size={13} />当前手机号：<strong>{job.currentPhone}</strong></div>
         )}
-        {job.phoneError && <div className="phone-error"><CircleAlert size={13} />{job.phoneError}</div>}
-        {job.smsStatus && !["idle", "unavailable"].includes(job.smsStatus) && (
+        {showExecutionLogs && job.phoneError && <div className="phone-error"><CircleAlert size={13} />{job.phoneError}</div>}
+        {showExecutionLogs && job.smsStatus && !["idle", "unavailable"].includes(job.smsStatus) && (
           <div className={`sms-status ${job.smsStatus === "error" ? "error" : ""}`}>
             {job.smsStatus === "error" ? <CircleAlert size={13} /> : <PhoneIncoming size={13} />}
             <span>{smsStatusText(job)}</span>
@@ -2564,17 +2570,34 @@ function JobRow({ prepareSmsProvider, job, token, expanded, onToggleLogs, onErro
               <Ban size={17} />取消任务
             </button>
           )}</>;
-  if (detail) return <div className="job-detail-content"><p className="detail-email">{job.email}</p><section className="detail-section"><h3>状态与当前操作</h3><StatusBadge status={job.status} />{stepContent}</section><section className="detail-section"><h3>额度与订阅</h3>{quotaContent}</section><section className="detail-section"><h3>接码与费用</h3><SmsSummary summary={job.smsSummary} billing={job.smsPoolBilling} />{job.smsSummary?.orders?.length > 0 && <div className="sms-order-history">{job.smsSummary.orders.map(order => <div key={order.id}><span>{order.providerName || "接码平台"}</span><span>{smsOrderStatusText(order.status)}</span><span>{order.amount && order.currency ? `${order.amount} ${order.currency}` : order.quote ? `报价 ${order.quote}` : "金额待确认"}</span></div>)}</div>}</section><section className="detail-section"><h3>时间</h3><dl className="detail-dates"><div><dt>创建时间</dt><dd>{formatInsightDate(job.createdAt)}</dd></div><div><dt>最近操作</dt><dd>{formatInsightDate(job.lastOperationAt || job.createdAt)}</dd></div></dl></section>{showSub2apiLinks && <section className="detail-section"><h3>Sub2API 关联 / 分组</h3><Sub2ApiLinkSummary value={sub2apiLink} loading={sub2apiLinksLoading} error={sub2apiLinksError} detailed /></section>}<section className="detail-section"><h3>任务操作</h3><div className="detail-actions">{actionContent}</div></section><section className="detail-section"><h3>执行日志</h3><JobLogs token={token} jobId={job.id} /></section></div>;
+  if (detail) return <div className="job-detail-content"><p className="detail-email">{job.email}</p><section className="detail-section"><h3>{showExecutionLogs ? "状态与当前操作" : "授权步骤"}</h3><StatusBadge status={job.status} />{showExecutionLogs ? stepContent : <AuthorizationSteps progress={progress}>{stepContent}</AuthorizationSteps>}</section><section className="detail-section"><h3>额度与订阅</h3>{quotaContent}</section><section className="detail-section"><h3>接码与费用</h3><SmsSummary summary={job.smsSummary} billing={job.smsPoolBilling} />{job.smsSummary?.orders?.length > 0 && <div className="sms-order-history">{job.smsSummary.orders.map(order => <div key={order.id}><span>{order.providerName || "接码平台"}</span><span>{smsOrderStatusText(order.status)}</span><span>{order.amount && order.currency ? `${order.amount} ${order.currency}` : order.quote ? `报价 ${order.quote}` : "金额待确认"}</span></div>)}</div>}</section><section className="detail-section"><h3>时间</h3><dl className="detail-dates"><div><dt>创建时间</dt><dd>{formatInsightDate(job.createdAt)}</dd></div><div><dt>最近操作</dt><dd>{formatInsightDate(job.lastOperationAt || job.createdAt)}</dd></div></dl></section>{showSub2apiLinks && <section className="detail-section"><h3>Sub2API 关联 / 分组</h3><Sub2ApiLinkSummary value={sub2apiLink} loading={sub2apiLinksLoading} error={sub2apiLinksError} detailed /></section>}<section className="detail-section"><h3>任务操作</h3><div className="detail-actions">{actionContent}</div></section>{showExecutionLogs && <section className="detail-section"><h3>执行日志</h3><JobLogs token={token} jobId={job.id} /></section>}</div>;
   return <tr className={`job-row status-${job.status} ${selected ? "selected-row" : ""}`}>
     <td className="select-cell"><input type="checkbox" checked={selected} onChange={onToggleSelected} disabled={!selectionSupported} aria-label={`选择 ${job.email}`} /></td>
     <td className="account-column"><div className="account-details"><strong title={job.email}>{job.email}</strong><span>{shortId(job.id)}</span></div><LoginMethodBadge job={job} /><div className="mobile-task-meta">{formatDateTime(job.createdAt)}</div>{showSub2apiLinks && <div className="sub2api-link-mobile"><Sub2ApiLinkSummary value={sub2apiLink} loading={sub2apiLinksLoading} error={sub2apiLinksError} /></div>}</td>
-    <td className="status-step-cell"><StatusBadge status={job.status} />{inputConfig ? <div className="task-inline-step">{stepContent}</div> : <><div className="prompt-line">{job.prompt}</div>{job.lastError && <div className="row-error">{extractResponseMessage(job.lastError)}</div>}</>}</td>
+    <td className="status-step-cell"><StatusBadge status={job.status} />{inputConfig ? <div className="task-inline-step">{stepContent}</div> : <><div className="prompt-line">{prompt}</div>{showExecutionLogs && job.lastError && <div className="row-error">{extractResponseMessage(job.lastError)}</div>}{!showExecutionLogs && ordinaryError && <div className="row-error">{ordinaryError}</div>}</>}</td>
     <td className="insight-cell quota-column">{quotaContent}</td>
     <td className="sms-column"><SmsSummary summary={job.smsSummary} billing={job.smsPoolBilling} /></td>
     <td className="task-time-cell"><div><span>创建</span><time dateTime={job.createdAt} title={formatInsightDate(job.createdAt)}>{formatDateTime(job.createdAt)}</time></div><div><span>操作</span><time dateTime={job.lastOperationAt || job.createdAt} title={formatInsightDate(job.lastOperationAt || job.createdAt)}>{formatDateTime(job.lastOperationAt || job.createdAt)}</time></div><small>{operationLabel(job.lastOperationType)}</small></td>
     <td className="actions-cell"><div className="row-actions"><button type="button" className="text-action" onClick={onToggleLogs} aria-label={`查看 ${job.email} 的任务详情`}>查看</button>{canExportSub2Api && <button type="button" className="text-action" onClick={download}><Download size={14} />{job.canDownload ? "下载" : "导出 JSON"}</button>}{mfaChangeAvailable && (job.canChangeMfa || job.mfaBusy) && <button type="button" className="text-action" onClick={changeMfa} disabled={submitting || job.mfaBusy} title="复用已有授权，成功后同步账号资料"><ShieldCheck size={14} />{job.mfaBusy ? "MFA 处理中" : "修改 MFA"}</button>}{onEmailRebind && <button type="button" className="text-action" onClick={() => onEmailRebind([job.id])} disabled={submitting || !job.canRebindEmail}><MailCheck size={14} />邮箱换绑</button>}{job.canLogoutDevices && <button type="button" className="text-action" onClick={logoutDevices} disabled={submitting}><LogOut size={14} />登出设备</button>}{job.canRetry && !job.canDownload && <button type="button" className="text-action" onClick={retry} disabled={submitting}>{job.canResume ? "继续" : "重试"}</button>}<MoreActions label="更多">{actionContent}</MoreActions></div></td>
     {showSub2apiLinks && <td className="sub2api-link-column"><Sub2ApiLinkSummary value={sub2apiLink} loading={sub2apiLinksLoading} error={sub2apiLinksError} /></td>}
   </tr>;
+}
+
+function fallbackAuthorizationProgress(job) {
+  const summary = ({ queued: "等待任务开始", starting: "正在登录账号", working: "正在处理当前步骤", password: "请输入账号密码", email_otp: "请输入邮箱验证码", mfa_otp: "请输入 6 位 2FA 验证码", phone: "请输入手机号或使用接码平台取号", phone_otp: "正在等待短信验证码", phone_skipped: "待接码，点击开始接码继续授权", completed: "本次操作已完成", failed: "本次授权未完成，请重试", canceled: "本次操作已取消，可以继续或重试", reauth_required: "登录状态已失效，请重新登录", resume_available: "流程可继续，点击继续流程恢复授权", login_ready: "登录已完成，可以继续授权", checking_account: "正在检测账号信息", refreshing: "正在刷新授权", finalizing: "正在完成授权", totp_starting: "正在设置 2FA", totp_setup_otp: "请将密钥添加到验证器，并输入验证码", password_add_starting: "正在添加密码" })[job.status] || "正在处理当前步骤";
+  const state = job.status === "failed" ? "failed" : job.status === "canceled" ? "canceled" : ["completed", "login_ready"].includes(job.status) ? "completed" : getInputConfig(job.status, job.currentPhone) || ["phone_skipped", "resume_available", "reauth_required"].includes(job.status) ? "waiting" : job.status === "queued" ? "pending" : "running";
+  return { summary, current: "current", steps: [{ id: "current", label: "当前状态", state, detail: summary }] };
+}
+
+function AuthorizationSteps({ progress, children }) {
+  const labels = { completed: "已完成", running: "进行中", waiting: "待操作", failed: "未完成", canceled: "已取消", pending: "待开始", warning: "未检测成功", skipped: "已复用" };
+  return <ol className="authorization-steps" aria-label="授权步骤进度">{progress.steps.map(step => {
+    const current = step.id === progress.current;
+    return <li key={step.id} className={`authorization-step step-${step.state}`} aria-current={current ? "step" : undefined}>
+      <span className="authorization-step-icon" aria-hidden="true">{step.state === "completed" ? <Check size={15} /> : ["failed", "warning", "waiting"].includes(step.state) ? <CircleAlert size={15} /> : step.state === "canceled" ? <Ban size={15} /> : <LoaderCircle size={15} className={step.state === "running" ? "spin" : undefined} />}</span>
+      <div className="authorization-step-body"><div className="authorization-step-heading"><strong>{step.label}</strong><span>{labels[step.state] || "待开始"}</span></div>{step.detail && <p className="authorization-step-description" role={current ? "status" : undefined}>{step.detail}</p>}{current && <div className="authorization-step-input">{children}</div>}</div>
+    </li>;
+  })}</ol>;
 }
 
 function JobLogs({ token, jobId }) {

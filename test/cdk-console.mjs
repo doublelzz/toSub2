@@ -103,7 +103,10 @@ try {
   equal(createdB.status, 201, "same email is independent in another tenant");
   const jobB = createdB.data.job;
   equal((await ownerA.call(`/api/jobs/${jobB.id}`)).status, 404, "cross-tenant detail rejected");
-  equal((await ownerB.call(`/api/jobs/${jobA.id}/logs`)).status, 404, "cross-tenant logs rejected");
+  equal((await ownerB.call(`/api/jobs/${jobA.id}/logs`)).status, 403, "ordinary CDKs cannot request protocol logs");
+  equal((await ownerA.call(`/api/jobs/${jobA.id}/logs`)).status, 403, "own protocol logs require an administrator too");
+  equal((await ownerA.call("/api/auth/me")).data.features.authorizationLogs, false, "ordinary bootstrap does not grant log access");
+  assert.ok(jobA.authorizationProgress.steps.length > 0, "imports return structured authorization steps"); assertions += 1;
   equal((await ownerB.call("/api/jobs/delete-batch", "POST", { ids: [jobA.id, jobB.id] })).status, 404, "mixed-tenant batch rejected without partial deletion");
   equal((await ownerB.call("/api/jobs")).data.pagination.totalAll, 1, "selection and counts scoped");
   const exportedA = await ownerA.call("/api/jobs/export-source", "POST", { ids: [jobA.id] });
@@ -134,6 +137,8 @@ try {
   equal(switched.data.workspace.id, keyA.id, "administrator can enter ordinary workspace");
   equal((await admin.call("/api/cdk/reveal", "POST", {})).data.secret, keyA.secret, "administrator sees explicitly selected workspace key");
   equal((await admin.call("/api/jobs")).data.jobs[0].id, jobA.id, "administrator ordinary view uses correct scope");
+  equal((await admin.call(`/api/jobs/${jobA.id}/logs`)).status, 200, "administrator retains logs while managing an ordinary workspace");
+  equal((await admin.call("/api/auth/me")).data.features.authorizationLogs, true, "log access follows the authenticated administrator");
   equal((await admin.call("/api/settings/workspace", "PUT", { workspaceId: keyA.id, settings: {} }, { "x-console-token": oldCsrf })).status, 403, "workspace switch invalidates old write token");
   await admin.call("/api/auth/workspace", "POST", { cdkId: adminId });
   equal((await ownerA.call("/api/jobs/delete-batch", "POST", { ids: [jobA.id, "missing-job"] })).status, 404, "failed deletion does not change inventory");

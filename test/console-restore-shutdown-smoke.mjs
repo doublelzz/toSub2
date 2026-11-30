@@ -58,6 +58,7 @@ await fs.writeFile(path.join(restoredDir, "job-meta.json"), `${JSON.stringify({
   updated_at: new Date().toISOString(),
   last_operation_at: restoredOperationAt,
   last_operation_type: "relogin",
+  authorization_progress: { version: 1, phase: "authorize", done: ["login", "insights"], attempt: 2 },
 }, null, 2)}\n`);
 await fs.mkdir(path.join(outputRoot, interruptedId), { recursive: true });
 await fs.writeFile(path.join(outputRoot, interruptedId, "job-meta.json"), `${JSON.stringify({
@@ -159,10 +160,12 @@ try {
   assert.equal(restored.lastError, "模拟的最近错误");
   assert.equal(restored.lastOperationAt, restoredOperationAt);
   assert.equal(restored.lastOperationType, "relogin");
+  assert.deepEqual(restored.authorizationProgress.steps.map(step => step.state), ["completed", "completed", "failed", "pending"], "persisted steps survive restoration without treating an older output file as new success");
   const interrupted = page.jobs.find((job) => job.id === interruptedId);
   assert.equal(interrupted.status, "failed");
   assert.equal(interrupted.canDownload, false);
   assert.equal(interrupted.canRetry, true);
+  assert.equal(interrupted.authorizationProgress.steps.length, 1, "legacy tasks expose only known current state");
   assert.equal(interrupted.lastOperationType, "initial_authorization");
   assert.match(interrupted.prompt, /服务重启中断/);
   const recoveredPassword = page.jobs.find((job) => job.id === interruptedPasswordId);
@@ -220,6 +223,7 @@ try {
   assert.ok(Date.now() - shutdownStartedAt < 5_000, "shutdown should abort the pending Sub2API monitor request");
   const metadata = JSON.parse(await storedFiles(outputRoot).readFile(path.join(outputRoot, created.job.id, "job-meta.json"), "utf8"));
   assert.equal(metadata.status, "canceled");
+  assert.equal(metadata.authorization_progress.version, 1, "new task progress is persisted with metadata");
   assert.equal(metadata.prompt, "本次流程已取消，已检测的账号信息仍可查看");
   console.log("console restore and graceful shutdown tests passed");
 } finally {

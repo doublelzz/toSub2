@@ -4,6 +4,7 @@
   "description": "通过协议登录 ChatGPT、完成 Codex 授权并生成 sub2api 导入文件",
   "type": "module",
   "scripts": {
+    "check:authorization-progress": "node test/authorization-progress.mjs && node test/authorization-progress-ui.mjs && node test/cdk-console.mjs",
     "check:storage": "node --check src/workspace-storage.mjs && node test/workspace-storage.mjs && node test/credential-store.mjs && node test/lazy-credentials.mjs && node test/console-restore-shutdown-smoke.mjs",
     "check:proxy-pool": "node --check src/proxy-pool.mjs && node test/proxy-pool.mjs && node test/proxy-pool-console.mjs && node test/proxy-pool-client-settings.mjs && node test/tls-transport.mjs && node test/offer-proxy-retry.mjs && node test/workspace-settings-ui.mjs",
     "check:account-export": "node test/account-token-export.mjs && node test/account-export-console.mjs && node test/account-export-ui.mjs",

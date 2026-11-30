@@ -15,6 +15,7 @@ import { createSmsPool } from "./sms-pool.mjs";
 import { createAnnouncementSanitizer } from "./announcement-html.mjs";
 import { createAnnouncementStore } from "./announcement-store.mjs";
 import { createProxyPool, normalizeProxyPool, workspaceProxyPool, PROXY_POOL_SETTING_KEY, LEGACY_PROXY_SETTING_KEY } from "./proxy-pool.mjs";
+import { ordinaryAuthorizationResponse } from "./authorization-progress.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cookieName = "tosub2_session";
@@ -25,6 +26,9 @@ const legacySmsSettingsKeys = ["chatgpt-onboarding.luban-api-key", "chatgpt-onbo
 
 function send(res, status, value) {
   if (res.headersSent) return;
+  if (res.authorizationDetails === false) {
+    value = ordinaryAuthorizationResponse(value, res.authorizationRoute);
+  }
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" }); res.end(JSON.stringify(value));
 }
 
@@ -280,7 +284,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
     const allowedSmsProviderSet = new Set(allowedSmsProviders);
     const smsProviders = (original.features?.smsProviders || []).filter((provider) => allowedSmsProviderSet.has(provider.id));
     const features = { ...original.features, smsProviders, teamManagement: original.features?.teamManagement === true && store.teamManagementAllowed(session.workspace.id),
-      allowedSmsProviders, cdk: true, admin: session.actor.role === "admin" };
+      allowedSmsProviders, cdk: true, admin: session.actor.role === "admin", authorizationLogs: session.actor.role === "admin" };
     if (!allowedSmsProviders.includes("pool")) delete features.smsPool;
     return { authenticated: true, token: session.csrf, account: store.get(session.actor.id), workspace: store.get(session.workspace.id), settings: visibleWorkspaceSettings(session.workspace.id), features, announcement: announcements.publicAnnouncement() };
   }
@@ -365,6 +369,11 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
   async function authenticatedApi(req, res, url, ip, session) {
     const actor = session.actor.id; const owner = session.workspace.id;
     req.actorId = actor;
+    req.authorizationDetails = res.authorizationDetails = session.actor.role === "admin";
+    res.authorizationRoute = /^\/api\/jobs(?:\/|$)/.test(url.pathname);
+    if (res.authorizationRoute && /\/logs$/.test(url.pathname) && !req.authorizationDetails) {
+      throw cdkError(403, "详细执行日志仅管理员可查看", "AUTHORIZATION_LOGS_FORBIDDEN");
+    }
     const writeScopedHead = res.writeHead;
     res.writeHead = function (...args) {
       const cdk = store.get(owner);

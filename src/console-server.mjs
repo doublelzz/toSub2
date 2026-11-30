@@ -31,6 +31,7 @@ import {
 import { createSmsProvider, publicSmsProviderDefinitions } from "./sms-providers.mjs";
 import { DEFAULT_TLS_PROFILE, DirectTlsProfileProbe, proxySupportsSessionRotation } from "./tls-transport.mjs";
 import { createProxyPool } from "./proxy-pool.mjs";
+import { ordinaryAuthorizationResponse, publicAuthorizationProgress, recordAuthorizationOutput, resetAuthorizationProgress, restoreAuthorizationProgress } from "./authorization-progress.mjs";
 
 const MAX_ACTIVE_JOBS = 20;
 const MAX_BATCH_JOBS = 500;
@@ -1395,6 +1396,7 @@ async function createJobRecord(email, credentials = {}, proxyUrl = null, phoneBi
     totpResultPath,
     passwordAddResultPath,
     logs: "",
+    authorizationProgress: { version: 1, phase: "login", done: [], insightsFailed: false, attempt: 1 },
     lastError: null,
     child: null,
     parserTail: "",
@@ -1473,6 +1475,7 @@ async function createJobRecord(email, credentials = {}, proxyUrl = null, phoneBi
     ...initialState,
   };
   if (job.queuedMode === "full") beginAuthorizationAutomationAttempt(job, "initial");
+  if (job.status !== "queued") job.authorizationProgress = null;
   try {
     await writeSmsSetup(job, phoneOptions.smsSetup || null);
     await saveJobMetadata(job);
@@ -1555,6 +1558,8 @@ async function prepareAndLaunchJob(job, mode, queueRunId) {
 }
 
 function enqueueJob(job, mode, startPrompt) {
+  resetAuthorizationProgress(job, mode);
+  job.authorizationLineTail = "";
   job.queueRunId = null;
   job.status = "queued";
   job.prompt = "已加入任务队列";
@@ -2267,6 +2272,9 @@ function consumeOutput(job, rawText) {
   }
   const text = `${proxyAttemptNotices}${sanitizeLog(rawText)}`
     .replace(/^\[proxy-session-attempt\][^\r\n]*(?:\r?\n)?/gim, "");
+  const previousProgress = JSON.stringify(job.authorizationProgress);
+  recordAuthorizationOutput(job, text);
+  if (previousProgress !== JSON.stringify(job.authorizationProgress)) void saveJobMetadata(job).catch(() => {});
   job.logs = `${job.logs}${text}`.slice(-MAX_LOG_CHARS);
   const scan = `${job.parserTail}${text}`;
   job.parserTail = scan.slice(-2_000);
@@ -4739,6 +4747,7 @@ function publicJobSmsSummary(job) {
 function publicJob(job) {
   const autoRepair = getAutoRepairEligibility(job);
   return {
+    authorizationProgress: publicAuthorizationProgress({ ...job, queuePosition: job.status === "queued" ? getQueuePosition(job) : 0 }),
     id: job.id,
     email: job.email,
     status: job.status,
@@ -5145,6 +5154,7 @@ async function syncCompletedOutputs(force = false) {
         createdAt: metadata.created_at || stamp, updatedAt: stamp,
         lastOperationAt: metadata.last_operation_at || metadata.created_at || stamp,
         lastOperationType: metadata.last_operation_type || "initial_authorization",
+        authorizationProgress: restoreAuthorizationProgress(metadata.authorization_progress),
         completedAt: resultSaved ? completedAt : null,
         outputPath: path.join(outputDir, "sub2api-import-oauth.json"),
         checkpointPath: path.join(outputDir, LOGIN_CHECKPOINT_FILENAME),
@@ -6018,6 +6028,7 @@ async function saveJobMetadata(job) {
         status: job.status,
         prompt: job.prompt || null,
         last_error: job.lastError || null,
+        authorization_progress: restoreAuthorizationProgress(job.authorizationProgress),
         result_saved: Boolean(job.resultSaved),
         sub2api_authorization_error: job.sub2ApiAuthorizationError || null,
         completed_at: job.completedAt || null,
@@ -6345,6 +6356,9 @@ async function readJson(req) {
 
 function sendJson(res, status, data) {
   if (res.headersSent) return;
+  if (res.authorizationDetails === false) {
+    data = ordinaryAuthorizationResponse(data, res.authorizationRoute);
+  }
   const body = JSON.stringify(data);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
