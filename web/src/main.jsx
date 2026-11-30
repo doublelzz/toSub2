@@ -1240,7 +1240,7 @@ function App({ auth }) {
           </>}
           <button type="button" className="sidebar-settings" onClick={() => setSettingsOpen(true)}><Settings2 size={17} />{auth.account.role === "admin" ? "系统配置" : "配置"}</button>
         </nav>
-        <div className="sidebar-footer"><span>{auth.workspace.note || "当前 CDK 工作区"}</span><p>授权与 MFA 共用账号归属</p></div>
+        <div className="sidebar-footer"><span>{auth.account.role === "admin" && auth.workspace.note || "当前 CDK 工作区"}</span><p>授权与 MFA 共用账号归属</p></div>
       </aside>
       <div className="workspace-content">
       <header className="topbar">
@@ -1260,7 +1260,7 @@ function App({ auth }) {
           <button type="button" className="secondary-button" onClick={() => { if (canLeaveAnnouncement()) void auth.logout().catch((failure) => setError(failure.message)); }}>退出</button>
         </div>
       </header>
-      {auth.workspace.id !== auth.account.id && <p className="cdk-scope-note">管理员正在查看 {auth.workspace.note || auth.workspace.label} 的工作区。此处操作和新增导入属于该 CDK。</p>}
+      {auth.account.role === "admin" && auth.workspace.id !== auth.account.id && <p className="cdk-scope-note">管理员正在查看 {auth.workspace.note || auth.workspace.label} 的工作区。此处操作和新增导入属于该 CDK。</p>}
       {activeWorkspace.startsWith("cdk-") && <CdkWorkspace auth={auth} section={activeWorkspace.slice(4)} onNavigate={(section) => setActiveWorkspace(`cdk-${section}`)} />}
       {activeWorkspace === "announcement" && adminView && auth.account.role === "admin" && <AnnouncementManager token={token} onChanged={auth.reload} onStateChange={reportAnnouncementState} />}
       {activeWorkspace === "sms-pool" && auth.account.role === "admin" && <SmsPoolWorkspace token={token} />}

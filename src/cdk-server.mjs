@@ -24,6 +24,18 @@ const deviceCookieName = (id) => `tosub2_device_${id.replace(/-/g, "")}`;
 const smsSettingsKey = "chatgpt-onboarding.sms-provider-settings-v1";
 const legacySmsSettingsKeys = ["chatgpt-onboarding.luban-api-key", "chatgpt-onboarding.luban-service-id"];
 
+function cdkForViewer(cdk, role) {
+  if (!cdk || role === "admin") return cdk;
+  const { note, ...visible } = cdk;
+  return visible;
+}
+
+function ledgerForViewer(items, role) {
+  if (role === "admin") return items;
+  const labels = { issue: "初始发放", topup: "管理员追加" };
+  return items.map(item => Object.hasOwn(labels, item.kind) ? { ...item, note: labels[item.kind] } : item);
+}
+
 function send(res, status, value) {
   if (res.headersSent) return;
   if (res.authorizationDetails === false) {
@@ -286,7 +298,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
     const features = { ...original.features, smsProviders, teamManagement: original.features?.teamManagement === true && store.teamManagementAllowed(session.workspace.id),
       allowedSmsProviders, cdk: true, admin: session.actor.role === "admin", authorizationLogs: session.actor.role === "admin" };
     if (!allowedSmsProviders.includes("pool")) delete features.smsPool;
-    return { authenticated: true, token: session.csrf, account: store.get(session.actor.id), workspace: store.get(session.workspace.id), settings: visibleWorkspaceSettings(session.workspace.id), features, announcement: announcements.publicAnnouncement() };
+    return { authenticated: true, token: session.csrf, account: cdkForViewer(store.get(session.actor.id), session.actor.role), workspace: cdkForViewer(store.get(session.workspace.id), session.actor.role), settings: visibleWorkspaceSettings(session.workspace.id), features, announcement: announcements.publicAnnouncement() };
   }
 
   function sessionCookie(req, value, expired = false, name = cookieName, maxAge = 86400, cookiePath = "/") {
@@ -415,7 +427,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
       } else throw cdkError(405, "请求方法不支持");
       return;
     }
-    if (url.pathname === "/api/cdk/ledger" && req.method === "GET") { send(res, 200, { cdk: store.get(owner), items: store.ledger(owner) }); return; }
+    if (url.pathname === "/api/cdk/ledger" && req.method === "GET") { send(res, 200, { cdk: cdkForViewer(store.get(owner), session.actor.role), items: ledgerForViewer(store.ledger(owner), session.actor.role) }); return; }
     if (url.pathname === "/api/cdk/reveal" && req.method === "POST") {
       const body = await readRequestJson(req);
       if (Object.hasOwn(body, "cdk")) {
@@ -434,7 +446,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
       const attempt = store.checkVerification(ip); const body = await readRequestJson(req);
       try {
         if (url.pathname.endsWith("merge-preview")) send(res, 200, store.mergePreview(owner, body.sourceCdk));
-        else { const result = store.merge(owner, body.sourceCdk, body.requestKey, body.fingerprint, body.amount); send(res, 200, result); }
+        else { const result = store.merge(owner, body.sourceCdk, body.requestKey, body.fingerprint, body.amount); send(res, 200, { ...result, cdk: cdkForViewer(result.cdk, session.actor.role) }); }
       } catch (error) { if (error.code === "INVALID_CDK") store.failedVerification(ip, "merge", String(body.sourceCdk || "").slice(0, 200), attempt); throw error; }
       return;
     }

@@ -26,7 +26,8 @@ const oldMedia = globalThis.matchMedia;
 globalThis.matchMedia = window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 window.HTMLElement.prototype.getClientRects = function () { return this.isConnected ? [{ width: 100, height: 20 }] : []; };
 const ui = await load("../web/src/WorkspaceUi.jsx", ["Drawer", "MoreActions", "TaskFilters", "TaskOverview", "ThemeControl", "useCalendarDay", "useDialogFocus"], filters);
-let auth = { authenticated: true, token: "fixture-rebind-owner", account: { id: "owner", role: "user" }, workspace: { id: "owner" }, features: { bulkActions: true }, logout() {} };
+const privateCdkNote = "synthetic-administrator-private-note";
+let auth = { authenticated: true, token: "fixture-rebind-owner", account: { id: "owner", role: "user", note: privateCdkNote }, workspace: { id: "owner", note: privateCdkNote }, features: { bulkActions: true }, logout() {} };
 const jobs = ["one", "two", "three", "four"].map(id => ({ id, email: `${id}@fixture.invalid`, status: "login_ready", canRebindEmail: id !== "four", canLogoutDevices: id !== "four", prompt: "登录成功，可以管理账号", createdAt: "2026-11-11T01:00:00Z" }));
 const calls = []; let busySource = false; let holdState = false; const pendingState = []; let pendingStart; let holdStart = false;
 const states = () => ({ sources: [...jobs].reverse().map(job => ({ id: `authorization:${job.id}`, email: job.email, sources: ["authorization"], busy: busySource, rebound: false })), items: [] });
@@ -68,6 +69,8 @@ const fill = value => act(() => {
 const render = () => act(async () => root.render(React.createElement(App, { auth })));
 try {
   await render();
+  assert.equal(container.textContent.includes(privateCdkNote), false, "ordinary users cannot render notes from an older bootstrap response");
+  assert.equal(container.querySelector(".sidebar-footer span").textContent, "当前 CDK 工作区");
   const firstRow = container.querySelector(".authorization-table tbody tr");
   assert.equal(button("邮箱换绑", firstRow).closest(".more-actions"), null, "single-account action is directly visible");
   await act(async () => button("邮箱换绑", firstRow).click());
@@ -110,8 +113,10 @@ try {
   await click("账号授权");
   assert.equal(container.querySelector(".rebind-mapping-dialog"), null, "leaving authorization clears pending account selection");
   await click("邮箱换绑", container.querySelector(".authorization-table"));
-  auth = { ...auth, token: "fixture-new-scope", workspace: { id: "different-owner" } };
+  auth = { ...auth, token: "fixture-new-scope", workspace: { id: "different-owner", note: privateCdkNote } };
   await render();
+  assert.equal(container.querySelector(".cdk-scope-note"), null, "ordinary users never render the administrator scope note");
+  assert.equal(container.textContent.includes(privateCdkNote), false);
   assert.equal(pendingState[0].signal.aborted, true);
   await act(async () => pendingState.shift().complete());
   assert.equal(container.querySelector(".rebind-mapping-dialog"), null, "old workspace response cannot open another workspace's dialog");
@@ -127,6 +132,10 @@ try {
   await click("登出设备（2）");
   assert.deepEqual(calls.find(call => call.route === "/api/jobs/logout-devices-batch").body.ids, ["three", "one"]);
   assert.equal(calls.some(call => call.route.endsWith("/change-mfa")), false);
+  auth = { ...auth, account: { id: "fixture-admin", role: "admin" } };
+  await render();
+  assert.equal(container.querySelector(".sidebar-footer span").textContent, privateCdkNote, "administrator notes remain visible while managing an ordinary workspace");
+  assert.ok(container.querySelector(".cdk-scope-note").textContent.includes(privateCdkNote));
   console.log("Authorization email rebind UI passed (direct row action, cross-page batch, fixed mapping, confirmation, busy guards, record navigation, cancellation and CDK isolation).");
 } finally {
   await act(() => root.unmount()); dom.window.close(); globalThis.matchMedia = oldMedia;

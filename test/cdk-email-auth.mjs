@@ -83,6 +83,16 @@ try {
   db.prepare("UPDATE login_challenges SET code_expires_at=? WHERE cdk_id=?").run(Date.now() - 1, keys[0].id);
   eq((await verify(user, newCode)).data.code, "OTP_EXPIRED"); cooldown(); await send(user);
   const bound = await verify(user); eq(bound.data.authenticated, true); eq(bound.data.account.email, "user@one.example"); ok(bound.data.account.emailBoundAt);
+  for (const route of [null, "/api/bootstrap", "/api/auth/me"]) {
+    const data = route ? (await user.call(route)).data : bound.data;
+    eq(Object.hasOwn(data.account, "note"), false, "ordinary authentication responses omit account notes");
+    eq(Object.hasOwn(data.workspace, "note"), false, "ordinary authentication responses omit workspace notes");
+    ok(!JSON.stringify(data).includes(keys[0].note), "administrator issuance note is absent from the login response");
+  }
+  const ownLedger = (await user.call("/api/cdk/ledger")).data;
+  eq(Object.hasOwn(ownLedger.cdk, "note"), false);
+  eq(ownLedger.items.find(item => item.kind === "issue").note, "初始发放", "legacy issuance notes use a neutral user description");
+  eq((await admin.call("/api/admin/cdks")).data.items.find(item => item.id === keys[0].id).note, keys[0].note, "administrator list retains notes");
   const outsider = client(); eq((await login(outsider, keys[0].secret)).data.authState, "verify_email");
   eq((await outsider.call("/api/cdk/merge", "POST", {})).status, 401, "new device cannot operate before email verification");
   const other = client(); await login(other, keys[1].secret); eq((await send(other, "USER@ONE.EXAMPLE")).status, 409);
@@ -93,9 +103,28 @@ try {
   eq(app.store.get(keys[0].id).balance, 10);
   const merging = client(); await login(merging, keys[3].secret); await send(merging, "merge@one.example"); const mergeCode = inbox.at(-1).code;
   const q = await user.call("/api/cdk/merge-preview", "POST", { sourceCdk: keys[3].secret });
-  eq((await user.call("/api/cdk/merge", "POST", { sourceCdk: keys[3].secret, requestKey: "merge-wins", fingerprint: q.data.fingerprint, amount: q.data.amount })).status, 200);
+  const mergeBody = { sourceCdk: keys[3].secret, requestKey: "merge-wins", fingerprint: q.data.fingerprint, amount: q.data.amount };
+  const merged = await user.call("/api/cdk/merge", "POST", mergeBody);
+  eq(merged.status, 200);
+  eq(Object.hasOwn(merged.data.cdk, "note"), false, "merge response omits target notes");
+  eq(Object.hasOwn((await user.call("/api/cdk/merge", "POST", mergeBody)).data.cdk, "note"), false, "idempotent merge response omits notes too");
   eq((await verify(merging, mergeCode)).status, 401, "merged card cannot finish an older binding challenge");
   eq(app.store.get(keys[0].id).balance, 20);
+  const privateNote = "synthetic-administrator-only-cdk-note";
+  const privateTopupNote = "synthetic-administrator-only-topup-note";
+  eq((await admin.call(`/api/admin/cdks/${keys[0].id}`, "PATCH", { note: privateNote })).data.note, privateNote);
+  eq((await admin.call(`/api/admin/cdks/${keys[0].id}/topups`, "POST", { amount: 3, note: privateTopupNote, requestKey: "note-privacy-topup" })).status, 200);
+  const privateLedger = (await user.call("/api/cdk/ledger")).data;
+  eq(privateLedger.items.find(item => item.kind === "topup").note, "管理员追加");
+  ok(!JSON.stringify(privateLedger).includes(privateNote) && !JSON.stringify(privateLedger).includes(privateTopupNote));
+  const adminLedger = (await admin.call(`/api/admin/cdks/${keys[0].id}/ledger`)).data;
+  eq(adminLedger.cdk.note, privateNote);
+  eq(adminLedger.items.find(item => item.kind === "topup").note, privateTopupNote);
+  eq((await admin.call("/api/admin/ledger")).data.items.find(item => item.kind === "topup" && item.cdkId === keys[0].id).note, privateTopupNote);
+  const adminScope = (await admin.call("/api/auth/workspace", "POST", { cdkId: keys[0].id })).data;
+  eq(adminScope.workspace.note, privateNote, "authenticated administrator retains notes in an ordinary workspace");
+  eq((await admin.call("/api/cdk/ledger")).data.cdk.note, privateNote);
+  await admin.call("/api/auth/workspace", "POST", { cdkId: app.store.adminId });
 
   const raceA = client(); const raceB = client(); await login(raceA, keys[4].secret); await login(raceB, keys[4].secret);
   await send(raceA, "winner@one.example"); const codeA = inbox.at(-1).code; cooldown(); await send(raceB, "loser@one.example"); const codeB = inbox.at(-1).code;
@@ -121,6 +150,9 @@ try {
   const persistenceCookie = admin.jar.get(adminDeviceName); db.close(); await app.close(); await start(); db = new DatabaseSync(path.join(root, ".cdk", "cdk.sqlite"));
   eq((await login(admin, process.env.TOSUB2_ADMIN_CDK)).data.authenticated, true, "device trust persists through restart"); eq(admin.jar.get(adminDeviceName), persistenceCookie);
   eq((await user.call("/api/auth/devices")).status, 200, "existing verified session survives normal restart");
+  eq(Object.hasOwn((await user.call("/api/bootstrap")).data.workspace, "note"), false, "restarted ordinary sessions still omit notes");
+  eq(app.store.get(keys[0].id).note, privateNote, "privacy filtering never erases the stored administrator note");
+  eq((await admin.call(`/api/admin/cdks/${keys[0].id}/ledger`)).data.items.find(item => item.kind === "topup").note, privateTopupNote);
   eq((await user.call(`/api/auth/devices/${devices[0].id}`, "DELETE")).status, 200);
   eq((await user.call("/api/bootstrap")).data.authenticated, false, "revocation invalidates the active session");
   eq((await login(user, keys[0].secret)).data.authState, "verify_email", "revoked browser needs email again");
