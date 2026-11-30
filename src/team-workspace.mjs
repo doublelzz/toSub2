@@ -633,5 +633,6 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
     planImport, inventory: () => state.accounts.map((row) => row.email),
     hasAccount: (email) => state.accounts.some((row) => row.email === teamEmail(email)),
     activeCount: () => [...active.values()].filter((run) => run.slot).length + network.size,
+    hasPendingWork: () => active.size > 0 || network.size > 0 || teamLocks.size > 0 || state.accounts.some((row) => LIVE.has(row.status)),
     pendingCount: () => state.accounts.filter((row) => row.status === "queued").length };
 }

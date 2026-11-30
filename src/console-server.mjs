@@ -6504,6 +6504,17 @@ return {
   },
   inventory() { return [...new Set([...listUniqueJobs().map((job) => job.email.toLowerCase()), ...mfaWorkspace.list().accounts.map((account) => account.email.toLowerCase()), ...(teamWorkspace?.inventory() || [])])]; },
   publicJobs: () => listUniqueJobs().map(publicJob),
+  deletionBlockers: () => {
+    const reasons = [];
+    if (listUniqueJobs().some((job) => isActive(job.status) || job.child || job.smsNumberAcquisitionPromise) || emailJobLocks.size) reasons.push("存在运行或排队的账号任务");
+    if (mfaWorkspace?.hasPendingWork()) reasons.push("存在未完成的 MFA 任务");
+    if (rebindWorkspace?.hasPendingWork()) reasons.push("存在未完成的邮箱换绑任务");
+    if (offerWorkspace?.hasPendingWork()) reasons.push("存在运行或排队的优惠检测任务");
+    if (teamWorkspace?.hasPendingWork()) reasons.push("存在未完成的 Team 任务");
+    if (sub2ApiMonitorPromise || sub2ApiRequestPromises.size || sub2ApiAutoRepairPromises.size || sub2ApiPushPromises.size) reasons.push("存在未完成的 Sub2API 操作");
+    if (outputSyncPromise) reasons.push("正在同步工作区记录");
+    return reasons;
+  },
   refreshPoolStatus: refreshSmsPoolStates,
   activeCount: () => [...jobs.values()].filter(occupiesActiveSlot).length + (offerWorkspace?.activeCount() || 0) + (teamWorkspace?.activeCount() || 0),
   pendingCount: () => [...jobs.values()].filter((job) => job.status === "queued").length,

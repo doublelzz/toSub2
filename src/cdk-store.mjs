@@ -92,6 +92,10 @@ export async function createCdkStore(root, vault) {
     CREATE INDEX IF NOT EXISTS bans_ip ON ip_bans(ip,revoked_at,expires_at);
   `);
   if (!db.prepare("PRAGMA table_info(imports)").all().some((column) => column.name === "actor_id")) db.exec("ALTER TABLE imports ADD COLUMN actor_id TEXT");
+  const cdkColumns = new Set(db.prepare("PRAGMA table_info(cdks)").all().map((column) => column.name));
+  for (const [name, type] of [["deleted_at", "INTEGER"], ["deleted_by", "TEXT"], ["delete_reason", "TEXT"]]) {
+    if (!cdkColumns.has(name)) db.exec(`ALTER TABLE cdks ADD COLUMN ${name} ${type}`);
+  }
   const transaction = (operation) => {
     db.exec("BEGIN IMMEDIATE");
     try { const result = operation(); db.exec("COMMIT"); return result; } catch (error) { db.exec("ROLLBACK"); throw error; }
@@ -104,10 +108,11 @@ export async function createCdkStore(root, vault) {
     smsPoolConsumed: -db.prepare("SELECT COALESCE(SUM(delta),0) AS total FROM ledger WHERE cdk_id=? AND kind='sms-pool'").get(row.id).total,
     allowedSmsProviders: allowedSmsProviders(row),
     teamManagementEnabled: teamManagementEnabled(row),
+    deletedAt: row.deleted_at ? new Date(row.deleted_at).toISOString() : null, deletedBy: row.deleted_by || null, deleteReason: row.delete_reason || "",
     email: row.bound_email || null, emailBoundAt: row.email_bound_at ? new Date(row.email_bound_at).toISOString() : null,
     trustedDevices: db.prepare("SELECT COUNT(*) AS n FROM trusted_devices WHERE cdk_id=? AND version=? AND revoked_at IS NULL AND expires_at>?").get(row.id, row.version, Date.now()).n,
     everConsumed: Boolean(row.ever_consumed), note: row.note, createdAt: new Date(row.created_at).toISOString(), lastLogin: row.last_login ? new Date(row.last_login).toISOString() : null, accounts: db.prepare("SELECT COUNT(*) AS total FROM accounts WHERE cdk_id=? AND deleted_at IS NULL").get(row.id).total } : null;
-  const requireActive = (id) => { const row = get(id); if (!row || row.status !== "active") throw cdkError(403, "CDK 已失效或被禁用"); return row; };
+  const requireActive = (id) => { const row = get(id); if (!row || row.deleted_at || row.status !== "active") throw cdkError(403, "CDK 已失效或被禁用"); return row; };
   const setting = (id, name) => { const row = db.prepare("SELECT value FROM settings WHERE cdk_id=? AND name=?").get(id, name); return row ? vault.open(row.value, `${id}:${name}`) : null; };
   const saveSetting = (id, name, value) => db.prepare("INSERT INTO settings VALUES(?,?,?,?) ON CONFLICT(cdk_id,name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at").run(id, name, vault.seal(value, `${id}:${name}`), Date.now());
   const allowedSmsProviders = (row) => {
@@ -252,14 +257,68 @@ export async function createCdkStore(root, vault) {
     if (initial?.secret && secretHash(initial.secret) === administrator.secret_hash) saveSetting(adminId, "login-secret", initial);
   }
   await fs.writeFile(path.join(directory, "database.marker"), "1\n", { mode: 0o600, flag: "wx" }).catch((error) => { if (error.code !== "EEXIST") throw error; });
+  const deletionIds = (ids) => {
+    if (!Array.isArray(ids) || !ids.length || ids.length > 100 || ids.some((id) => typeof id !== "string" || !/^[a-f0-9-]{36}$/.test(id)) || new Set(ids).size !== ids.length) throw cdkError(422, "请选择 1 至 100 张不同的 CDK");
+    return ids;
+  };
+  const deletionItem = (id, runtimeReasons) => {
+    const row = get(id);
+    if (!row) throw cdkError(404, "所选 CDK 不存在，请刷新列表");
+    const reasons = [];
+    if (row.role === "admin") reasons.push("初始化管理员不能删除");
+    if (row.deleted_at) reasons.push("此 CDK 已删除");
+    if (row.bound_email && row.status === "active") reasons.push("已绑定邮箱，请先禁用此 CDK");
+    if (row.reserved > 0) reasons.push(`有 ${row.reserved} 次预留尚未结算`);
+    if (db.prepare("SELECT 1 FROM imports WHERE cdk_id=? AND status='pending'").get(id)) reasons.push("存在待完成或待恢复的导入");
+    if (db.prepare("SELECT 1 FROM sms_pool_operations WHERE cdk_id=? AND status NOT IN ('verified','released')").get(id)) reasons.push("存在未完成的接码操作");
+    reasons.push(...runtimeReasons(id));
+    const fingerprint = crypto.createHash("sha256").update(JSON.stringify([row.id, row.version, row.status, row.bound_email, row.balance, row.reserved, row.consumed, row.ever_consumed, row.note, row.merged_into, row.deleted_at])).digest("hex");
+    return { ...publicCdk(row), canDelete: !reasons.length, reasons, fingerprint };
+  };
   const store = {
     adminId, publicCdk,
     allowedSmsProviders: (id) => allowedSmsProviders(get(id)),
-    smsProviderAllowed(id, providerId) { const row = get(id); return row?.status === "active" && allowedSmsProviders(row).includes(providerId); },
-    teamManagementAllowed(id) { const row = get(id); return row?.status === "active" && teamManagementEnabled(row); },
+    smsProviderAllowed(id, providerId) { const row = get(id); return Boolean(row && !row.deleted_at && row.status === "active" && allowedSmsProviders(row).includes(providerId)); },
+    teamManagementAllowed(id) { const row = get(id); return Boolean(row && !row.deleted_at && row.status === "active" && teamManagementEnabled(row)); },
     get: (id) => publicCdk(get(id)),
-    list: () => db.prepare("SELECT * FROM cdks ORDER BY role,created_at DESC").all().map(publicCdk),
-    rawIds: () => db.prepare("SELECT id,role,status FROM cdks").all(),
+    isActive(id) { const row = get(id); return Boolean(row && !row.deleted_at && row.status === "active"); },
+    isDeleted: (id) => Boolean(get(id)?.deleted_at),
+    list: ({ deleted = false } = {}) => db.prepare(`SELECT * FROM cdks WHERE deleted_at IS ${deleted ? "NOT NULL" : "NULL"} ORDER BY role,created_at DESC`).all().map(publicCdk),
+    rawIds: () => db.prepare("SELECT id,role,status FROM cdks WHERE deleted_at IS NULL").all(),
+    previewDeletion(ids, actor, runtimeReasons = () => []) {
+      if (requireActive(actor).role !== "admin") throw cdkError(403, "需要管理员权限");
+      const items = deletionIds(ids).map((id) => deletionItem(id, runtimeReasons));
+      return { items, canDelete: items.every((item) => item.canDelete), remainingTotal: items.reduce((total, item) => total + BigInt(item.balance), 0n).toString() };
+    },
+    deleteCdks({ targets, reason, acknowledged }, actor, runtimeReasons = () => []) {
+      if (!Array.isArray(targets)) throw cdkError(422, "缺少删除确认信息");
+      const ids = deletionIds(targets.map((item) => item?.id));
+      if (targets.some((item) => typeof item.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(item.fingerprint))) throw cdkError(422, "请先检查所选 CDK 的删除资格");
+      if (typeof reason !== "string" || !reason.trim() || reason.trim().length > 160) throw cdkError(422, "请填写 1 至 160 字的删除原因");
+      reason = reason.trim();
+      return transaction(() => {
+        if (requireActive(actor).role !== "admin") throw cdkError(403, "需要管理员权限");
+        const items = ids.map((id) => deletionItem(id, runtimeReasons));
+        for (let index = 0; index < items.length; index += 1) {
+          const item = items[index];
+          if (item.deletedAt && item.role !== "admin") continue;
+          if (!item.canDelete) throw cdkError(409, `${item.label}：${item.reasons.join("；")}，整批未删除`, "CDK_DELETE_BLOCKED");
+          if (item.fingerprint !== targets[index].fingerprint) throw cdkError(409, `${item.label} 的信息已变化，请重新检查后删除，整批未删除`, "CDK_DELETE_STALE");
+        }
+        const pending = items.filter((item) => !item.deletedAt);
+        if (pending.some((item) => item.email || item.balance > 0) && acknowledged !== true) throw cdkError(422, "请确认剩余次数和账号访问将失效");
+        const at = Date.now();
+        for (const item of pending) {
+          db.prepare("UPDATE cdks SET deleted_at=?,deleted_by=?,delete_reason=?,version=version+1 WHERE id=?").run(at, actor, reason, item.id);
+          db.prepare("UPDATE trusted_devices SET revoked_at=COALESCE(revoked_at,?) WHERE cdk_id=?").run(at, item.id);
+          db.prepare("UPDATE login_challenges SET expires_at=MIN(expires_at,?) WHERE cdk_id=?").run(at, item.id);
+          db.prepare("UPDATE sessions SET expires_at=MIN(expires_at,?) WHERE cdk_id=?").run(at, item.id);
+          db.prepare("UPDATE sessions SET workspace_id=cdk_id,csrf=? WHERE workspace_id=? AND cdk_id<>?").run(crypto.randomBytes(24).toString("base64url"), item.id, item.id);
+          audit(actor, "delete-cdk", item.id, { reason, balance: item.balance, consumed: item.consumed, email: item.email, status: item.status, batchSize: ids.length });
+        }
+        return { items: ids.map((id) => publicCdk(get(id))), deletedCount: pending.length, alreadyDeletedCount: items.length - pending.length };
+      });
+    },
     workspaceMigrated: (id) => Boolean(db.prepare("SELECT 1 FROM meta WHERE key=?").get(`workspace-documents-v1:${id}`)),
     workspaceDocuments: (id) => db.prepare("SELECT name,payload,mtime FROM workspace_documents WHERE cdk_id=?").all(id),
     workspaceDocument: (id, name) => db.prepare("SELECT name,payload,mtime FROM workspace_documents WHERE cdk_id=? AND name=?").get(id, name),
@@ -593,6 +652,7 @@ export async function createCdkStore(root, vault) {
     update(id, patch, actor) {
       return transaction(() => {
         const row = get(id); if (!row) throw cdkError(404, "CDK 不存在");
+        if (row.deleted_at) throw cdkError(409, "已删除的 CDK 不能修改");
         if (Object.hasOwn(patch, "teamManagementEnabled")) {
           if (get(actor)?.role !== "admin") throw cdkError(403, "需要管理员权限");
           if (row.role === "admin") throw cdkError(409, "管理员始终拥有 Team 空间权限");
@@ -619,7 +679,7 @@ export async function createCdkStore(root, vault) {
     },
     rotate(id, actor) {
       return transaction(() => {
-        const row = get(id); if (!row || row.status === "merged") throw cdkError(409, "不能轮换此 CDK");
+        const row = get(id); if (!row || row.deleted_at || row.status === "merged") throw cdkError(409, "不能轮换此 CDK");
         const secret = randomSecret(row.role === "admin" ? "TS2-ADMIN" : "TS2");
         db.prepare("UPDATE cdks SET secret_hash=?,label=?,version=version+1 WHERE id=?").run(secretHash(secret), `${row.role === "admin" ? "TS2-ADMIN" : "TS2"}-••••-${secret.slice(-4)}`, id);
         saveSetting(id, "login-secret", { secret });
@@ -631,14 +691,14 @@ export async function createCdkStore(root, vault) {
       amount = positiveInteger(amount, "追加次数"); note = String(note || "").trim().slice(0, 160);
       if (!note || !requestKey) throw cdkError(422, "追加需要备注和幂等标识");
       return transaction(() => {
-        const row = get(id); if (!row || row.role !== "user" || row.status === "merged") throw cdkError(409, "不能为此 CDK 追加次数");
+        const row = get(id); if (!row || row.deleted_at || row.role !== "user" || row.status === "merged") throw cdkError(409, "不能为此 CDK 追加次数");
         const previous = db.prepare("SELECT delta,note FROM ledger WHERE cdk_id=? AND kind='topup' AND reference=?").get(id, requestKey);
         if (previous) { if (previous.delta !== amount || previous.note !== note) throw cdkError(409, "幂等标识对应内容已变化"); return publicCdk(row); }
         if (!Number.isSafeInteger(row.balance + amount)) throw cdkError(422, "追加后次数超过上限");
         db.prepare("UPDATE cdks SET balance=balance+? WHERE id=?").run(amount, id); ledger(id, "topup", amount, requestKey, note, actor); audit(actor, "topup", id, { amount }); return publicCdk(get(id));
       });
     },
-    authenticate(secret) { if (typeof secret !== "string" || secret.length < 24 || secret.length > 200) return null; const row = db.prepare("SELECT * FROM cdks WHERE secret_hash=? AND status='active'").get(secretHash(secret)); return row ? publicCdk(row) : null; },
+    authenticate(secret) { if (typeof secret !== "string" || secret.length < 24 || secret.length > 200) return null; const row = db.prepare("SELECT * FROM cdks WHERE secret_hash=? AND status='active' AND deleted_at IS NULL").get(secretHash(secret)); return row ? publicCdk(row) : null; },
     rememberSecret(id, secret) {
       return transaction(() => {
         const row = requireActive(id);
@@ -664,8 +724,8 @@ export async function createCdkStore(root, vault) {
       if (!secret || secret.length > 200) return null;
       const session = db.prepare("SELECT * FROM sessions WHERE id_hash=?").get(secretHash(secret)); if (!session) return null;
       const owner = get(session.cdk_id); const workspace = get(session.workspace_id); const now = Date.now();
-      if (!owner || owner.status !== "active" || owner.version !== session.version || session.expires_at <= now || session.last_seen + 2 * 60 * 60_000 <= now) { db.prepare("DELETE FROM sessions WHERE id_hash=?").run(session.id_hash); return null; }
-      if (!workspace || workspace.status !== "active") {
+      if (!owner || owner.deleted_at || owner.status !== "active" || owner.version !== session.version || session.expires_at <= now || session.last_seen + 2 * 60 * 60_000 <= now) { db.prepare("DELETE FROM sessions WHERE id_hash=?").run(session.id_hash); return null; }
+      if (!workspace || workspace.deleted_at || workspace.status !== "active") {
         if (owner.role !== "admin") { db.prepare("DELETE FROM sessions WHERE id_hash=?").run(session.id_hash); return null; }
         db.prepare("UPDATE sessions SET workspace_id=?,csrf=? WHERE id_hash=?").run(owner.id, crypto.randomBytes(24).toString("base64url"), session.id_hash);
         return store.session(secret);

@@ -419,5 +419,5 @@ export async function createEmailRebindWorkspace({ root, vault, listSources, res
     }
     await persist();
   } catch { initializationError = "换绑工作区无法读取或保存，请检查本地存储"; }
-  return { list, logs: (id, options) => journal.read(privateItem(id), options), preview: publicPreview, start, submit, manual, retry, cancel, remove, importRecords, isBusy, shutdown };
+  return { list, logs: (id, options) => journal.read(privateItem(id), options), preview: publicPreview, start, submit, manual, retry, cancel, remove, importRecords, isBusy, hasPendingWork: () => active.size > 0 || deleting.size > 0 || [...items.values()].some((item) => ACTIVE.has(item.status)), shutdown };
 }

@@ -38,7 +38,7 @@ export function createCdkEmailAuth({ db, vault, createSession, now = () => Date.
   const pending = (token) => {
     const row = typeof token === "string" && token.length <= 200 ? db.prepare("SELECT * FROM login_challenges WHERE id_hash=?").get(secretHash(token)) : null;
     const cdk = row && owner(row.cdk_id);
-    if (!row || row.expires_at <= now() || !cdk || cdk.status !== "active" || cdk.version !== row.version || cdk.bound_email !== row.original_email) throw cdkError(401, "登录验证已过期，请重新输入 CDK", "AUTH_CHALLENGE_EXPIRED");
+    if (!row || row.expires_at <= now() || !cdk || cdk.deleted_at || cdk.status !== "active" || cdk.version !== row.version || cdk.bound_email !== row.original_email) throw cdkError(401, "登录验证已过期，请重新输入 CDK", "AUTH_CHALLENGE_EXPIRED");
     return row;
   };
   const retryAt = (id) => (db.prepare("SELECT MAX(created_at) AS at FROM login_email_sends WHERE cdk_id=?").get(id)?.at || 0) + 60000;
@@ -48,13 +48,13 @@ export function createCdkEmailAuth({ db, vault, createSession, now = () => Date.
   const validDevice = (cdkId, token) => {
     if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
     const cdk = owner(cdkId);
-    if (!cdk?.bound_email || !cdk.email_verified_at || cdk.status !== "active") return null;
+    if (!cdk?.bound_email || !cdk.email_verified_at || cdk.deleted_at || cdk.status !== "active") return null;
     return db.prepare("SELECT * FROM trusted_devices WHERE cdk_id=? AND token_hash=? AND version=? AND revoked_at IS NULL AND expires_at>?").get(cdkId, secretHash(token), cdk.version, now()) || null;
   };
   return {
     begin(id, ip, userAgent = "") {
       return transaction(() => {
-        const cdk = owner(id); if (!cdk || cdk.status !== "active") throw cdkError(401, "CDK 不可用");
+        const cdk = owner(id); if (!cdk || cdk.deleted_at || cdk.status !== "active") throw cdkError(401, "CDK 不可用");
         const token = random(); const csrf = random();
         db.prepare("DELETE FROM login_challenges WHERE expires_at<=?").run(now());
         const count = db.prepare("SELECT COUNT(*) AS n FROM login_challenges WHERE cdk_id=?").get(id).n;

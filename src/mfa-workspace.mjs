@@ -967,5 +967,5 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
     initializationError = "MFA 工作区资料无法读取或保存，请检查本地数据文件";
   }
 
-  return { list, logs, preview: (text) => { const rows = parseImport(text); return { accounts: rows.map(({ email }) => ({ email })), count: rows.length }; }, importAccounts, start, startFromAuthorization, logoutFromAuthorization, syncToAuthorization, logoutAll: (options) => start(options, "logout_all"), cancel, exportAccounts, history, isBusy, shutdown };
+  return { list, logs, preview: (text) => { const rows = parseImport(text); return { accounts: rows.map(({ email }) => ({ email })), count: rows.length }; }, importAccounts, start, startFromAuthorization, logoutFromAuthorization, syncToAuthorization, logoutAll: (options) => start(options, "logout_all"), cancel, exportAccounts, history, isBusy, hasPendingWork: () => reservations.size > 0 || activeTasks.size > 0 || [...accounts.values()].some(processing), shutdown };
 }

@@ -350,5 +350,6 @@ export async function createOfferWorkspace({ root, vault, parseText, resolveSour
     db.close();
   }
   return { access: () => { access(); return { allowed: true, minimumBalance: 1, charge: 0 }; }, list, preview, start, query, exportContent, recheck, input: inputValue, stop, retry, tick, activeCount, isBusy, shutdown,
+    hasPendingWork: () => active.size > 0 || Boolean(db.prepare("SELECT 1 FROM items WHERE status IN ('queued','running','waiting_input')").get()),
     async stopAll() { for (const row of db.prepare("SELECT id FROM batches WHERE status IN ('running','paused')").all()) await stop(row.id, true); } };
 }

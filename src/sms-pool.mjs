@@ -277,7 +277,7 @@ export function createSmsPool({ store, createProvider = createSmsProvider, provi
       if (CLOSED.has(current.state)) throw fail("SMS_POOL_CLOSED", "此接码操作已结束");
       if (current.allocation && !current.allocation.abandoned) return { ...clone(current.allocation), operationId, poolEntryId: current.allocation.entryId };
       requirePoolAccess(ownerId, operationId);
-      if (store.get(ownerId)?.status !== "active") throw fail("SMS_POOL_DISABLED", "当前 CDK 已禁用");
+      if (!store.isActive(ownerId)) throw fail("SMS_POOL_DISABLED", "当前 CDK 已禁用");
       if (!config().rules.enabled) throw fail("SMS_POOL_DISABLED", "管理员接码池已关闭");
       const categorySnapshot = { categoryId: current.categoryId || "other", categoryName: current.categoryName || "其他", categoryFeeVersion: current.categoryFeeVersion || 1 };
       const requireCategory = () => { try { category(categorySnapshot.categoryId, { active: true }); } catch (error) { store.settleSmsOperation(ownerId, operationId, { reason: "所选接码分类已停用或归档" }); throw error; } };
@@ -285,7 +285,7 @@ export function createSmsPool({ store, createProvider = createSmsProvider, provi
       const tried = new Set(); const waitDeadline = Date.now() + Math.max(30000, current.maxAttempts * 15000);
       const ticket = {}; const removeTicket = () => { const index = requestQueue.indexOf(ticket); if (index >= 0) requestQueue.splice(index, 1); };
       const sleep = async (milliseconds) => { const until = Date.now() + milliseconds; do {
-        if (closing || !canContinue() || CLOSED.has(operation(ownerId, operationId).state) || !canUseProvider(ownerId, "pool") || store.get(ownerId)?.status !== "active" || !config().rules.enabled) return;
+        if (closing || !canContinue() || CLOSED.has(operation(ownerId, operationId).state) || !canUseProvider(ownerId, "pool") || !store.isActive(ownerId) || !config().rules.enabled) return;
         await new Promise((resolve) => setTimeout(resolve, Math.min(100, Math.max(0, until - Date.now()))));
       } while (Date.now() < until); };
       try {
@@ -295,7 +295,7 @@ export function createSmsPool({ store, createProvider = createSmsProvider, provi
         if (current.state === "unknown") throw fail("SMS_POOL_UNKNOWN", "此前接码结果待核实，不能重复取号", { uncertain: true });
         requirePoolAccess(ownerId, operationId);
         requireCategory();
-        if (closing || !canContinue() || store.get(ownerId)?.status !== "active" || !config().rules.enabled) break;
+        if (closing || !canContinue() || !store.isActive(ownerId) || !config().rules.enabled) break;
         if (!requestQueue.includes(ticket)) requestQueue.push(ticket);
         if (requestQueue[0] !== ticket || activeRequests >= (config().rules.requestConcurrency || DEFAULT_RULES.requestConcurrency)) {
           if (Date.now() >= waitDeadline) break;
@@ -325,7 +325,7 @@ export function createSmsPool({ store, createProvider = createSmsProvider, provi
           requireCategory();
           current = operation(ownerId, operationId);
           if (CLOSED.has(current.state)) throw fail("SMS_POOL_CLOSED", "接码操作已停止");
-          if (closing || !canContinue() || store.get(ownerId)?.status !== "active" || !config().rules.enabled) break;
+          if (closing || !canContinue() || !store.isActive(ownerId) || !config().rules.enabled) break;
           const client = createProvider(providerId, providerConfig, providerOptions);
           current = store.updateSmsOperation(ownerId, operationId, (value) => { value.state = "requesting"; value.attempts.push({ ...categorySnapshot, id: attemptId, entryId: choice.entry.id, credentialId: choice.credential.id,
             providerId, config: attemptConfig, startedAt: now(), state: "requesting" }); return value; });
@@ -349,7 +349,7 @@ export function createSmsPool({ store, createProvider = createSmsProvider, provi
           order: clone(order), configVersion: choice.configVersion, abandoned: false, submitted: false };
         const allocated = store.allocateSmsOrder(ownerId, operationId, allocation, now());
         if (!allocated.allocation) { current = operation(ownerId, operationId); if (allocated.conflict === "operation_stopped") { store.queueSmsOrderCancellation(allocation, { reason: "operation_stopped", now: now() }); throw fail("SMS_POOL_CLOSED", "接码操作已停止"); } continue; }
-        if (closing || !canContinue() || store.get(ownerId)?.status !== "active") {
+        if (closing || !canContinue() || !store.isActive(ownerId)) {
           store.queueSmsOrderCancellation(allocation, { reason: "operation_stopped_after_purchase", now: now() });
           store.updateSmsOperation(ownerId, operationId, (value) => { value.allocation.abandoned = true; value.state = "reserved"; return value; });
           store.settleSmsOperation(ownerId, operationId, { reason: "取号完成时任务已停止或接码权限已变化" });
@@ -384,7 +384,7 @@ export function createSmsPool({ store, createProvider = createSmsProvider, provi
         const value = config(); const selectedCategory = category(categoryId, { active: true }); if (!summary(categoryId).available) throw fail("SMS_POOL_DISABLED", "所选接码分类暂时不可用，请稍后重试");
         if (input.expectedFee !== undefined && input.expectedFee !== selectedCategory.fee || input.feeVersion !== undefined && input.feeVersion !== selectedCategory.feeVersion) throw fail("SMS_POOL_FEE_CHANGED", "接码分类收费已变更，请重新确认后开始");
         const actorId = input.actorId || ownerId; const actor = actorId === "recovery" ? null : store.get(actorId);
-        if (actorId === ownerId && actor?.status !== "active") throw cdkError(403, "CDK 已失效或被禁用");
+        if (actorId === ownerId && !store.isActive(ownerId)) throw cdkError(403, "CDK 已失效或被禁用");
         if (actorId !== "recovery" && (!actor || actor.status !== "active" || actorId !== ownerId && actor.role !== "admin")) throw cdkError(403, "接码操作人无权访问当前 CDK");
         const prepared = store.prepareSmsOperation(ownerId, { operationId: input.operationId, jobId: input.jobId, runId: input.runId, email, actorId,
           categoryId, categoryName: selectedCategory.name, categoryFee: selectedCategory.fee, categoryFeeVersion: selectedCategory.feeVersion, fee: selectedCategory.fee, policyVersion: value.version, maxAttempts: value.rules.maxAttempts });

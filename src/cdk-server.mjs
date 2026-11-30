@@ -124,6 +124,8 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
     return proxyPools.get(id);
   }
   const recoveryLocked = new Set();
+  const workspaceWrites = new Map();
+  const cdkMutations = new Set();
   const trustedProxies = String(process.env.TOSUB2_TRUSTED_PROXIES || "").split(",").map((value) => value.trim()).filter(Boolean);
   if (trustedProxies.some((address) => !normalizeClientIp(address))) throw new Error("TOSUB2_TRUSTED_PROXIES 需要有效的明确 IP 地址列表");
   let shuttingDown = false; let acceptingWork = false; let cursor = 0; let server; let queueTimer; let cleanupTimer;
@@ -140,7 +142,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
   const availableSlots = () => globalSlots;
   let scheduling = false;
   function scheduleAll() {
-    const list = [...workspaces.values()]; if (!list.length || shuttingDown) return;
+    const list = [...workspaces].filter(([id]) => !store.isDeleted(id)).map(([, workspace]) => workspace); if (!list.length || shuttingDown) return;
     for (const workspace of list) workspace.checkOfferAccess?.();
     globalSlots = Math.max(0, 20 - list.reduce((total, workspace) => total + workspace.activeCount(), 0));
     cursor = (cursor + 1) % list.length;
@@ -155,7 +157,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
   function requestSchedule() { if (scheduling) return; scheduling = true; setImmediate(() => { scheduling = false; scheduleAll(); }); }
 
   async function workspaceFor(id) {
-    const cdk = store.get(id); if (!cdk) throw cdkError(404, "工作区不存在");
+    const cdk = store.get(id); if (!cdk || cdk.deletedAt) throw cdkError(404, "工作区不存在或已删除");
     if (workspaces.has(id)) return workspaces.get(id);
     if (creating.has(id)) return creating.get(id);
     const promise = (async () => {
@@ -170,10 +172,10 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
         offerVault: { seal: (value, scope) => vault.seal(value, `offers:${id}:${scope}`), open: (value, scope) => vault.open(value, `offers:${id}:${scope}`) },
         teamVault: { seal: (value, scope) => vault.seal(value, `team:${id}:${scope}`), open: (value, scope) => vault.open(value, `team:${id}:${scope}`) },
         teamCanUse: () => store.teamManagementAllowed(id),
-        offerCanUse: () => !shuttingDown && store.get(id)?.status === "active" && store.get(id).balance >= 1,
+        offerCanUse: () => !shuttingDown && store.isActive(id) && store.get(id).balance >= 1,
         legacyUsed: (email) => store.legacyUsed(id, email),
         markLegacyUsed: (email) => store.markLegacyUsed(id, email),
-        isEnabled: () => acceptingWork && !shuttingDown && store.get(id)?.status === "active",
+        isEnabled: () => acceptingWork && !shuttingDown && store.isActive(id),
         availableSlots,
         requestSchedule,
         async readMonitor() {
@@ -233,7 +235,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
       throw error;
     } finally {
       if (store.pendingImports().some((item) => item.cdk_id === id)) recoveryLocked.add(id); else recoveryLocked.delete(id);
-      if (!recoveryLocked.has(id)) workspace?.resume(); release(); if (importing.get(id) === gate) importing.delete(id);
+      if (!recoveryLocked.has(id) && store.isActive(id)) workspace?.resume(); release(); if (importing.get(id) === gate) importing.delete(id);
     }
   }
 
@@ -338,7 +340,30 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
       }
       send(res, 200, { authenticated: false, features: { cdk: true } }); return;
     }
-    const session = authenticated(req); const actor = session.actor.id; const owner = session.workspace.id;
+    const session = authenticated(req);
+    const owner = session.workspace.id;
+    const writing = !["GET", "HEAD"].includes(req.method) && !url.pathname.startsWith("/api/admin/");
+    if (writing) workspaceWrites.set(owner, (workspaceWrites.get(owner) || 0) + 1);
+    try { return await authenticatedApi(req, res, url, ip, session); }
+    finally {
+      if (writing) {
+        const remaining = workspaceWrites.get(owner) - 1;
+        if (remaining) workspaceWrites.set(owner, remaining); else workspaceWrites.delete(owner);
+      }
+    }
+  }
+
+  function deletionRuntimeReasons(id) {
+    const reasons = [];
+    if (creating.has(id)) reasons.push("工作区正在加载");
+    if (importing.has(id) || recoveryLocked.has(id)) reasons.push("工作区正在导入或恢复");
+    if (workspaceWrites.has(id) || cdkMutations.has(id)) reasons.push("工作区有操作正在提交，请稍后重试");
+    reasons.push(...(workspaces.get(id)?.deletionBlockers?.() || []));
+    return reasons;
+  }
+
+  async function authenticatedApi(req, res, url, ip, session) {
+    const actor = session.actor.id; const owner = session.workspace.id;
     req.actorId = actor;
     const writeScopedHead = res.writeHead;
     res.writeHead = function (...args) {
@@ -459,9 +484,17 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
         send(res, 200, result);
         return;
       }
-      const body = ["POST", "PATCH", "PUT"].includes(req.method) ? await readRequestJson(req) : {};
+      const body = ["POST", "PATCH", "PUT", "DELETE"].includes(req.method) ? await readRequestJson(req) : {};
+      if (url.pathname === "/api/admin/cdks/delete-preview" && req.method === "POST") {
+        send(res, 200, store.previewDeletion(body.ids, actor, deletionRuntimeReasons)); return;
+      }
+      if (url.pathname === "/api/admin/cdks/delete-batch" && req.method === "POST") {
+        const result = store.deleteCdks(body, actor, deletionRuntimeReasons);
+        for (const item of result.items) workspaces.get(item.id)?.pause();
+        send(res, 200, result); return;
+      }
       if (url.pathname === "/api/admin/cdks") {
-        if (req.method === "GET") send(res, 200, { items: store.list() });
+        if (req.method === "GET") send(res, 200, { items: store.list(), deletedItems: store.list({ deleted: true }) });
         else if (req.method === "POST") send(res, 201, { items: store.generate(body, actor) });
         else throw cdkError(405, "请求方法不支持");
         return;
@@ -470,7 +503,16 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
       if (cdkMatch) {
         const id = cdkMatch[1]; const action = cdkMatch[2];
         if (req.method === "GET" && action === "ledger") send(res, 200, { cdk: store.get(id), items: store.ledger(id) });
-        else if (req.method === "PATCH" && !action) { const result = store.update(id, body, actor); if (result.status === "disabled") await workspaces.get(id)?.stop(); else workspaces.get(id)?.resume(); send(res, 200, result); }
+        else if (req.method === "DELETE" && !action) {
+          if (!Array.isArray(body.targets) || body.targets.length !== 1 || body.targets[0]?.id !== id) throw cdkError(422, "删除确认与所选 CDK 不一致");
+          const result = store.deleteCdks(body, actor, deletionRuntimeReasons); workspaces.get(id)?.pause(); send(res, 200, result);
+        }
+        else if (req.method === "PATCH" && !action) {
+          if (cdkMutations.has(id)) throw cdkError(409, "此 CDK 的管理操作尚未完成，请稍后重试");
+          cdkMutations.add(id);
+          try { const result = store.update(id, body, actor); if (result.status === "disabled") await workspaces.get(id)?.stop(); else workspaces.get(id)?.resume(); send(res, 200, result); }
+          finally { cdkMutations.delete(id); }
+        }
         else if (req.method === "POST" && action === "topups") send(res, 200, store.topup(id, body.amount, body.note, body.requestKey, actor));
         else if (req.method === "POST" && action === "rotate") send(res, 200, store.rotate(id, actor));
         else throw cdkError(405, "请求方法不支持");
@@ -506,7 +548,7 @@ export async function startCdkServer({ createWorkspace, root = process.env.ONBOA
       }
       throw cdkError(404, "管理接口不存在");
     }
-    if (url.pathname.startsWith("/api/offers/")) assertOfferAccess(() => store.get(owner)?.status === "active" && store.get(owner).balance >= 1);
+    if (url.pathname.startsWith("/api/offers/")) assertOfferAccess(() => store.isActive(owner) && store.get(owner).balance >= 1);
     if (url.pathname.startsWith("/api/teams/") && !store.teamManagementAllowed(owner)) throw cdkError(403, "当前 CDK 未开通 Team 空间，请联系管理员", "TEAM_FEATURE_FORBIDDEN");
     const workspace = await workspaceFor(owner);
     if (url.pathname === "/api/sub2api/bind" && req.method === "POST") {
