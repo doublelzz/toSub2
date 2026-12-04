@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { authorizationIdentity, sessionIdentity } from "./account-insights.mjs";
 import { TlsFingerprintTransport, DEFAULT_TLS_PROFILE, browserIdentityForTlsProfile } from "./tls-transport.mjs";
+import { accountUnavailable, loginErrorMessage, sanitizeLoginMessage } from "./account-login-errors.mjs";
 
 const text = (value) => typeof value === "string" ? value.trim() : "";
 export const teamEmail = (value) => text(value).toLowerCase();
@@ -8,6 +9,7 @@ const integer = (value) => typeof value === "number" && Number.isSafeInteger(val
 const date = (value) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 export const TEAM_ERRORS = {
   TEAM_AUTH_EXPIRED: "账号授权已过期，请更新登录后重试",
+  TEAM_ACCOUNT_DEACTIVATED: "账号已被封禁、删除或停用",
   TEAM_IDENTITY: "登录信息与所选账号不一致，请更新授权",
   TEAM_FORBIDDEN: "当前账号无权执行此操作，或上游要求重新验证会话",
   TEAM_CHALLENGE: "上游返回安全验证页面，请更新登录后重试",
@@ -24,7 +26,7 @@ export function teamError(code, status = 409, uncertain = false) {
 }
 export function publicTeamError(error) {
   return { code: Object.hasOwn(TEAM_ERRORS, error?.code) ? error.code : "TEAM_UNAVAILABLE",
-    message: TEAM_ERRORS[error?.code] || TEAM_ERRORS.TEAM_UNAVAILABLE };
+    message: error?.code === "TEAM_ACCOUNT_DEACTIVATED" && sanitizeLoginMessage(error.loginMessage) || TEAM_ERRORS[error?.code] || TEAM_ERRORS.TEAM_UNAVAILABLE };
 }
 export function teamIdentity(source, email) {
   try {
@@ -156,6 +158,11 @@ export async function createTeamClient({ session, email, proxyUrl = "", chatgptB
           "oai-device-id": deviceId, "user-agent": browser.userAgent, "accept-language": browser.acceptLanguage,
           accept: "application/json", "content-type": "application/json", origin: base.origin, referer: `${base.origin}/admin/members` },
         ...(body ? { body: JSON.stringify(body) } : {}) });
+      if ([401, 403].includes(response.status)) {
+        let denied;
+        try { const raw = await response.text(); if (Buffer.byteLength(raw) <= 4_000_000) denied = JSON.parse(raw); } catch {}
+        if (accountUnavailable(denied)) throw Object.assign(teamError("TEAM_ACCOUNT_DEACTIVATED", response.status), { loginMessage: loginErrorMessage(denied, [identity.accessToken, proxyUrl]) });
+      }
       if (response.status === 401) throw teamError("TEAM_AUTH_EXPIRED");
       if (response.status === 403) throw teamError(response.headers?.get?.("cf-mitigated") ? "TEAM_CHALLENGE" : "TEAM_FORBIDDEN", 403);
       if (response.status === 404) throw teamError("TEAM_NOT_FOUND", 404);

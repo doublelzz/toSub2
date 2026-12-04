@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseOfferImport } from "./offer-workspace.mjs";
 import { fetchMailboxOtpCandidates, filterMailboxOtpCandidatesByRequestTime } from "./mail-otp.mjs";
 import { createTeamClient, teamIdentity, teamEmail, teamError, publicTeamError, teamCanRemove, teamCanCancelInvite, teamRoleChoices, teamRoleLabel, TEAM_INVITE_ROLES, teamInviteRoleChoices, teamSnapshotCapabilities } from "./team-client.mjs";
+import { OFFER_ERRORS } from "./offer-checker.mjs";
 
 const text = (value) => typeof value === "string" ? value.trim() : "";
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -75,11 +76,11 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
     const transferChain = transferHistory.length ? [transferHistory[0].fromEmail, ...transferHistory.map((item) => item.toEmail)] : [displayAccount?.email || account.email];
     const data = snapshot?.subscription || team.lastSubscription || null;
     return { id: team.id, workspaceId: team.workspaceId, name: team.name, planType: team.planType,
-      accountId, email: account.email, accounts: candidates, status: account.status, message: account.message || "", stale,
+      accountId, email: account.email, accounts: candidates, status: account.status, message: account.message || "", errorCode: account.errorCode || "", stale,
       capabilities: snapshot?.capabilities || { canInvite: false, canRemove: false, roleLabel: "身份待确认" },
       subscription: data, subscriptionStale: !snapshot?.subscription || Boolean(snapshot?.errors?.subscription),
       membersTotal: snapshot?.members?.total ?? null, pendingInvites: snapshot?.invites?.total ?? null,
-      checkedAt: snapshot?.checkedAt || null, errors: snapshot?.errors || {}, logs: (team.logs || []).slice(0, 100), displayAccountId: team.displayAccountId || null, displayEmail: displayAccount?.email || account.email, transferHistory, transferChain, busy: teamLocks.has(team.id) || isBusy(account.email),
+      checkedAt: snapshot?.checkedAt || null, errors: snapshot?.errors || {}, logs: (team.logs || []).slice(0, 100), displayAccountId: accountId, displayEmail: account.email, transferHistory, transferChain, busy: teamLocks.has(team.id) || isBusy(account.email),
       canDelete: !deleteBlocked(team.accountIds.map(accountOf), team.id) };
   }
   function overview() {
@@ -271,6 +272,11 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
       merged.capabilities.canInvite = false; merged.capabilities.canRemove = false; merged.capabilities.canChangeRoles = false;
     }
     shareSnapshot(team, account, fresh);
+    for (const record of state.transfers.filter((row) => row.teamId === team.id && row.targetAccountId === account.id && row.status === "remove-unknown")) {
+      if (!fresh.members || fresh.errors.members || fresh.capabilities?.role !== "account-owner") continue;
+      const source = fresh.members.items.find((row) => row.id === record.sourceMemberId || row.email === record.sourceEmail);
+      if (!source) finishTransfer(team, record, account);
+    }
     return fresh;
   }
   async function discoverAccount(account, run) {
@@ -285,6 +291,8 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
         if (run.controller.signal.aborted || !canUse()) throw teamError("TEAM_CANCELLED");
         const team = state.teams.find((row) => row.workspaceId === discovered.id);
         const fresh = await updateSnapshot(client, account, team, discovered);
+        const deactivated = Object.values(fresh.errors).find((error) => error.code === "TEAM_ACCOUNT_DEACTIVATED");
+        if (deactivated) throw Object.assign(teamError("TEAM_ACCOUNT_DEACTIVATED"), { loginMessage: deactivated.message });
         if (Object.keys(fresh.errors).length) errors += 1;
         addLog(team, account.actorId, "sync", Object.keys(fresh.errors).length ? "部分信息同步失败，已保留可用数据" : "团队、成员、邀请与席位已同步", Object.keys(fresh.errors).length ? "partial" : "success");
       }
@@ -356,11 +364,11 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
       account.message = result.found ? result.errors ? `${result.found} 个团队已识别，${result.errors} 个团队存在同步失败项` : `已同步 ${result.found} 个团队` : "该账号尚未发现可访问的 Team 空间";
       account.errorCode = "";
     })().catch((error) => {
-      const safe = publicTeamError(error);
+      const safe = publicTeamError(error), loginCode = Object.hasOwn(OFFER_ERRORS, error.offerCode) ? error.offerCode : "";
       const auth = error.code === "TEAM_AUTH_EXPIRED" || ["authorization_invalid", "token_expired"].includes(error.offerCode);
       account.status = account.sessionInvalidated || auth ? "auth_expired" : run.controller.signal.aborted ? "interrupted" : "failed";
-      account.errorCode = account.sessionInvalidated || auth ? "TEAM_AUTH_EXPIRED" : safe.code;
-      account.message = account.sessionInvalidated ? "所有设备已登出，请重新登录" : run.controller.signal.aborted ? "任务已停止，可重新识别或登录" : error.offerCode ? "账号登录未完成，请检查资料或重新登录" : safe.message;
+      account.errorCode = account.sessionInvalidated || auth ? "TEAM_AUTH_EXPIRED" : run.controller.signal.aborted ? "TEAM_CANCELLED" : loginCode === "account_deactivated" ? "TEAM_ACCOUNT_DEACTIVATED" : loginCode || safe.code;
+      account.message = account.sessionInvalidated ? "所有设备已登出，请重新登录" : run.controller.signal.aborted ? "任务已停止，可重新识别或登录" : loginCode ? error.loginMessage || OFFER_ERRORS[loginCode] : safe.message;
     }).finally(async () => {
       account.prompt = null; account.updatedAt = stamp(); active.delete(account.id);
       await save(); if (!closing) requestSchedule();
@@ -451,9 +459,9 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
     return publicTeam(team);
   }
   function transferRequestKey(body) { const key = text(body.requestKey); if (!/^[a-zA-Z0-9_-]{16,100}$/.test(key)) throw fail("缺少有效转让请求标识，请重新操作"); return key; }
-  function transferAccount(team, id, label) {
+  function transferAccount(team, id, label, requireLinked = true) {
     const account = accountOf(id);
-    if (!team.accountIds.includes(id)) throw fail(`${label}没有关联当前团队`, 409);
+    if (requireLinked && !team.accountIds.includes(id)) throw fail(`${label}没有关联当前团队`, 409);
     if (account.hidden) throw fail(`${label}的管理记录已删除，请重新导入`, 409);
     return account;
   }
@@ -467,22 +475,54 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
     const targetMember = members.find((row) => row.email === target.email);
     const errors = [];
     if (current.id === target.id) errors.push("新账号不能与当前管理账号相同");
-    if (current.status !== "ready") errors.push("当前管理账号尚未准备好，请先完成识别");
-    if (target.status !== "ready") errors.push("新账号尚未完成登录和 Team 识别");
     if (Object.keys(fresh.errors || {}).length) errors.push("新账号的 Team 成员数据尚未完整同步");
     if (!targetMember) errors.push("新账号不在当前 Team 中");
-    else if (targetMember.role !== "account-owner") errors.push("新账号不是当前 Team 的所有者，转让已停止");
+    else if (targetMember.role !== "account-owner" || fresh.capabilities?.role !== "account-owner") errors.push("新账号不是当前 Team 的所有者，转让已停止");
     if (!sourceMember) errors.push("当前管理账号不在当前 Team 中");
     else if (sourceMember.role !== "account-owner") errors.push("当前管理账号已经不是当前 Team 的所有者");
     if (sourceMember?.scimManaged) errors.push("当前管理账号由 SCIM 管理，不能自动降级");
     if (members.filter((row) => row.role === "account-owner").length < 2) errors.push("当前 Team 只有一位所有者，不能转让");
     return { errors, sourceMember, targetMember, owners: members.filter((row) => row.role === "account-owner").length };
   }
+  function linkTransferTarget(team, target, fresh) {
+    const identity = fresh.members?.items.find((row) => row.email === target.email);
+    if (Object.keys(fresh.errors || {}).length || identity?.role !== "account-owner" || fresh.capabilities?.role !== "account-owner") return;
+    if (!team.accountIds.includes(target.id)) team.accountIds.push(target.id);
+    Object.assign(target, { status: "ready", errorCode: "", prompt: null, message: "已确认当前 Team 的所有者身份", updatedAt: stamp() });
+  }
+  function adoptTransferTarget(team, record, target) {
+    team.selectedAccountId = target.id;
+    team.displayAccountId ||= record.sourceAccountId;
+    if (!record.historyId) {
+      record.historyId = crypto.randomUUID();
+      team.transferHistory.push({ id: record.historyId, workspaceId: team.workspaceId, fromAccountId: record.sourceAccountId, fromEmail: record.sourceEmail, toAccountId: target.id, toEmail: target.email, at: stamp() });
+    }
+    record.ownershipTransferred = true;
+  }
+  function finishTransfer(team, record, target) {
+    adoptTransferTarget(team, record, target);
+    team.accountIds = team.accountIds.filter((id) => id !== record.sourceAccountId);
+    delete team.snapshots[record.sourceAccountId];
+    const current = accountOf(record.sourceAccountId);
+    if (current.status === "ready") current.message = "已从当前 Team 移除，其他 Team 与账号资料保留";
+    current.updatedAt = stamp();
+    target.status = "ready"; target.message = "已成为当前 Team 的管理账号"; target.updatedAt = stamp();
+    record.status = "completed"; record.phase = "completed"; record.message = "Team 所有权已转移，原账号已移除"; record.updatedAt = stamp();
+    addLog(team, record.actorId, "transfer", `${current.email} -> ${target.email}`);
+  }
+  function transferBusy(team, current, target) {
+    return teamLocks.has(team.id) || [...new Set([...team.accountIds, current.id, target.id])].some((id) => {
+      const account = accountOf(id);
+      return LIVE.has(account.status) || isBusy(account.email) || isAccountBusy(account.email);
+    });
+  }
   async function inspectTransfer(team, current, target, signal, saveSnapshot = true) {
     return withClient(target, signal, async (client) => {
       const discovered = (await client.discover()).find((row) => row.id === team.workspaceId);
       if (!discovered) throw teamError("TEAM_NOT_FOUND", 404);
       const fresh = await updateSnapshot(client, target, team, discovered);
+      if (signal.aborted || !canUse()) throw teamError("TEAM_CANCELLED");
+      linkTransferTarget(team, target, fresh);
       if (saveSnapshot) await save();
       const validation = transferValidation(team, current, target, fresh);
       return { discovered, fresh, validation };
@@ -491,32 +531,38 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
   async function transferPreview(id, body = {}) {
     access();
     const team = teamOf(id), current = transferAccount(team, text(body.currentAccountId) || team.selectedAccountId, "当前管理账号");
-    const target = transferAccount(team, text(body.targetAccountId), "新账号");
-    if (teamLocks.has(id)) return { canTransfer: false, reason: "当前 Team 正在执行其他操作，请稍后重试", current: { id: current.id, email: current.email }, target: { id: target.id, email: target.email, status: target.status } };
-    const validation = await inspectTransfer(team, current, target, new AbortController().signal);
-    return { canTransfer: validation.validation.errors.length === 0, reason: validation.validation.errors[0] || "", errors: validation.validation.errors,
-      workspaceId: team.workspaceId, current: { id: current.id, email: current.email, role: validation.validation.sourceMember?.role || null, memberId: validation.validation.sourceMember?.id || null },
-      target: { id: target.id, email: target.email, status: target.status, role: validation.validation.targetMember?.role || null, memberId: validation.validation.targetMember?.id || null },
-      owners: validation.validation.owners, transferChain: publicTeam(team).transferChain };
+    const target = transferAccount(team, text(body.targetAccountId), "新账号", false);
+    if (current.id === target.id) throw fail("新账号不能与当前管理账号相同", 409);
+    if (transferBusy(team, current, target) || network.size >= 3) return { canTransfer: false, reason: "Team 或账号正在执行其他操作，请稍后重试", current: { id: current.id, email: current.email }, target: { id: target.id, email: target.email, status: target.status } };
+    const operationKey = `transfer-preview:${crypto.randomUUID()}`, run = { email: target.email, controller: new AbortController() };
+    teamLocks.add(id); network.set(operationKey, run);
+    const task = (async () => {
+      const validation = await inspectTransfer(team, current, target, run.controller.signal);
+      return { canTransfer: validation.validation.errors.length === 0, reason: validation.validation.errors[0] || "", errors: validation.validation.errors,
+        workspaceId: team.workspaceId, current: { id: current.id, email: current.email, role: validation.validation.sourceMember?.role || null, memberId: validation.validation.sourceMember?.id || null },
+        target: { id: target.id, email: target.email, status: target.status, role: validation.validation.targetMember?.role || null, memberId: validation.validation.targetMember?.id || null },
+        owners: validation.validation.owners, transferChain: publicTeam(team).transferChain };
+    })().finally(() => { teamLocks.delete(id); network.delete(operationKey); requestSchedule(); });
+    run.done = task; return task;
   }
   async function transfer(id, body, actorId) {
     access();
     const team = teamOf(id), key = transferRequestKey(body), currentId = text(body.currentAccountId) || team.selectedAccountId, targetId = text(body.targetAccountId);
     const current = accountOf(currentId), target = accountOf(targetId), digest = hash({ id, currentAccountId: current.id, targetAccountId: target.id });
+    if (current.id === target.id) throw fail("新账号不能与当前管理账号相同", 409);
     let record = state.transfers.find((row) => row.id === key)
       || state.transfers.find((row) => row.teamId === id && row.sourceAccountId === current.id && row.targetAccountId === target.id && ["demotion-unknown", "remove-unknown"].includes(row.status));
     if (record) {
       if (record.digest !== digest) throw fail("同一转让请求标识不能用于其他 Team 转让", 409);
-      if (record.status === "completed") return transferResult(team, record, { success: true });
+      if (record.status === "completed") return transferResult(team, record, { success: true, ownershipTransferred: true, removed: true });
       if (! ["demotion-unknown", "remove-unknown"].includes(record.status)) throw fail("该转让正在执行或需要先同步核对", 409);
     } else {
-      transferAccount(team, current.id, "当前管理账号"); transferAccount(team, target.id, "新账号");
-      if (teamLocks.has(id) || team.accountIds.some((accountId) => isBusy(accountOf(accountId).email) || LIVE.has(accountOf(accountId).status)) || isAccountBusy(current.email) || isAccountBusy(target.email)) throw fail("团队或账号正在执行任务，请稍后重试", 409);
+      transferAccount(team, current.id, "当前管理账号"); transferAccount(team, target.id, "新账号", false);
+      if (transferBusy(team, current, target)) throw fail("团队或账号正在执行任务，请稍后重试", 409);
       if (network.size >= 3) throw fail("当前有多个团队操作，请稍后重试", 409);
       record = { id: key, digest, status: "running", phase: "preparing", teamId: id, workspaceId: team.workspaceId, sourceAccountId: current.id, sourceEmail: current.email, targetAccountId: target.id, targetEmail: target.email, actorId, sourceMemberId: null, targetMemberId: null, message: "正在检查新账号和当前 Team", at: stamp(), updatedAt: stamp() };
       state.transfers.push(record); state.transfers = state.transfers.slice(-500);
     }
-    if (!team.accountIds.includes(target.id)) throw fail("新账号没有关联当前团队，请先完成识别", 409);
     if (record.status !== "completed" && !team.accountIds.includes(current.id) && record.status !== "remove-unknown") throw fail("当前管理账号没有关联当前团队", 409);
     const run = { email: target.email, controller: new AbortController() }, operationKey = record.id;
     teamLocks.add(id); network.set(operationKey, run);
@@ -526,12 +572,15 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
         const discovered = (await client.discover()).find((row) => row.id === team.workspaceId);
         if (!discovered) throw teamError("TEAM_NOT_FOUND", 404);
         const fresh = await updateSnapshot(client, target, team, discovered);
+        if (record.status === "completed") return transferResult(team, record, { success: true, ownershipTransferred: true, removed: true });
         const validation = transferValidation(team, current, target, fresh);
         const members = fresh.members?.items || [];
         let sourceMember = members.find((row) => row.id === record.sourceMemberId && row.email === current.email) || members.find((row) => row.email === current.email);
         const targetMember = members.find((row) => row.email === target.email);
-        if (!targetMember || targetMember.role !== "account-owner") throw fail("新账号不是当前 Team 的所有者，转让已停止", 409);
+        if (!targetMember || targetMember.role !== "account-owner" || fresh.capabilities?.role !== "account-owner") throw fail("新账号不是当前 Team 的所有者，转让已停止", 409);
         if (Object.keys(fresh.errors || {}).length) throw fail("新账号的 Team 成员数据尚未完整同步", 409);
+        if (run.controller.signal.aborted || !canUse()) throw teamError("TEAM_CANCELLED");
+        linkTransferTarget(team, target, fresh);
         if (!record.sourceMemberId) {
           if (!validation.sourceMember || validation.sourceMember.role !== "account-owner") throw fail("当前管理账号不是当前 Team 的所有者，转让已停止", 409);
           if (validation.owners < 2) throw fail("当前 Team 只有一位所有者，不能转让", 409);
@@ -549,18 +598,7 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
           return after;
         };
         const complete = async () => {
-          team.accountIds = team.accountIds.filter((accountId) => accountId !== current.id);
-          delete team.snapshots[current.id]; team.selectedAccountId = target.id;
-          team.displayAccountId ||= current.id;
-          team.transferHistory ||= [];
-          if (!record.historyId) {
-            record.historyId = crypto.randomUUID();
-            team.transferHistory.push({ id: record.historyId, workspaceId: team.workspaceId, fromAccountId: current.id, fromEmail: current.email, toAccountId: target.id, toEmail: target.email, at: stamp() });
-          }
-          current.message = "已从当前 Team 移除，其他 Team 与账号资料保留"; current.updatedAt = stamp();
-          target.status = "ready"; target.message = "已成为当前 Team 的管理账号"; target.updatedAt = stamp();
-          record.status = "completed"; record.phase = "completed"; record.message = "Team 所有权已转移，原账号已移除"; record.updatedAt = stamp();
-          addLog(team, actorId, "transfer", `${current.email} -> ${target.email}`);
+          if (record.status !== "completed") finishTransfer(team, record, target);
           await save();
           return transferResult(team, record, { success: true, ownershipTransferred: true, removed: true });
         };
@@ -579,6 +617,10 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
             record.phase = "demotion-confirmed"; record.message = "原管理账号已降级，准备移除"; record.updatedAt = stamp(); await save();
           }
         }
+        // The new owner becomes the management identity as soon as demotion is confirmed,
+        // including when the following removal response is lost.
+        adoptTransferTarget(team, record, target);
+        await save();
         const latest = team.snapshots[target.id]?.members?.items || [];
         sourceMember = latest.find((row) => row.id === record.sourceMemberId && row.email === current.email);
         if (record.phase === "remove-unknown" && !sourceMember) return complete();
@@ -594,6 +636,7 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
       });
     })().catch(async (error) => {
       if (record.status === "running") { record.status = record.mutationStarted && record.phase === "demotion-running" ? "demotion-unknown" : record.mutationStarted && record.phase === "remove-running" ? "remove-unknown" : "failed"; record.message = record.status.endsWith("unknown") ? "请求结果不明，请重新核对转让结果" : error.message; record.updatedAt = stamp(); await save(); }
+      if (record.status === "remove-unknown" && record.ownershipTransferred) return transferResult(team, record, { verifying: true, ownershipTransferred: true });
       throw error;
     }).finally(() => { teamLocks.delete(id); network.delete(operationKey); requestSchedule(); });
     run.done = task; return task;
@@ -753,7 +796,7 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
           if (kind === "remove" && peer.email === teamEmail(body.memberEmail) && after.members && !after.errors.members && !after.members.items.some((row) => row.email === peer.email)) {
             team.accountIds = team.accountIds.filter((id) => id !== otherId); delete team.snapshots[otherId];
             if (team.selectedAccountId === otherId) team.selectedAccountId = account.id;
-            peer.message = "该账号已从此团队移除，其他团队与账号资料保留";
+            if (peer.status === "ready") peer.message = "该账号已从此团队移除，其他团队与账号资料保留";
           }
         }
         shareSnapshot(team, account, after);

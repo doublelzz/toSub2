@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { protocolEnvironment } from "./cdk-security.mjs";
 import { OFFER_ERRORS, offerError } from "./offer-checker.mjs";
+import { sanitizeLoginMessage } from "./account-login-errors.mjs";
 
 // Private JSON messages use pipes. Credentials never enter argv or diagnostic logs.
 export function createOfferRunner(protocolScript, { loginOnly = false } = {}) {
@@ -29,7 +30,11 @@ export function createOfferRunner(protocolScript, { loginOnly = false } = {}) {
         else if (message.type === "mail_sent") onMailSent(message.at);
         else if (message.type === "session") onSession(message.session);
         else if (message.type === "result") finish(null, message.result);
-        else if (message.type === "error") finish(offerError(Object.hasOwn(OFFER_ERRORS, message.code) ? message.code : "login_failed", message.retryable === true, message.stage));
+        else if (message.type === "error") {
+          const failure = offerError(Object.hasOwn(OFFER_ERRORS, message.code) ? message.code : "login_failed", message.retryable === true, message.stage);
+          if (loginOnly) failure.loginMessage = sanitizeLoginMessage(message.loginMessage, [payload.proxyUrl, payload.session?.accessToken, ...Object.values(payload.credentials || {})]);
+          finish(failure);
+        }
       } catch { abort(); finish(offerError("invalid_response")); }
     });
     child.once("error", () => finish(offerError("network", true)));

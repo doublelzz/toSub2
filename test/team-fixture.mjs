@@ -9,7 +9,7 @@ const member = (email, role, index) => ({ id: `user-${index}`, account_user_id: 
   seat_type: "default", created_time: "2026-11-27T02:00:00Z", is_scim_managed: false });
 export async function createTeamFixture() {
   const state = { requests: [], partial: false, clamp: 100, failModule: "", failDiscovery: false, mode: "prepurchase", nextInvite: "", nextRemove: "", nextRole: "", defaultSeat: "default", mailAt: null,
-    nextInviteLagReads: 0, nextRoleLagReads: 0, nextCancelInvite: "", nextCancelInviteLagReads: 0, staleCollections: new Map(),
+    nextInviteLagReads: 0, nextRoleLagReads: 0, nextCancelInvite: "", nextCancelInviteLagReads: 0, staleCollections: new Map(), loginFailures: new Map(), accountFailures: new Map(),
     spaces: new Map([
       [TEAM_A, { name: "协作团队", purchased: 10, premium: 0, invites: [], members: [member("owner@example.com", "account-owner", "owner"), member("other-owner@example.com", "account-owner", "other-owner"), member("admin@example.com", "account-admin", "admin"), member("member@example.com", "standard-user", "member"), member("viewer@example.com", "analytics-viewer", "viewer")] }],
       [TEAM_B, { name: "研究团队", purchased: 40, premium: 0, invites: [], members: [member("owner@example.com", "account-owner", "owner-b"), ...Array.from({ length: 25 }, (_, i) => member(`research-${i}@example.com`, "standard-user", `research-${i}`))] }],
@@ -36,11 +36,15 @@ export async function createTeamFixture() {
       return send({ url: `${base}/${["manual@example.com", "auto@example.com"].includes(target) ? "email-verification" : "log-in/password"}` });
     }
     if (["/log-in/password", "/email-verification"].includes(url.pathname)) { if (url.pathname === "/email-verification" && loginEmail === "auto@example.com") state.mailAt = Date.now(); return send({}); }
-    if (url.pathname === "/api/accounts/password/verify") return body.password === "fixture-private-password" ? send({ continue_url: `${base}/login-callback` }) : send({ error: { code: "incorrect_password" } }, 400);
+    if (url.pathname === "/api/accounts/password/verify") {
+      if (state.loginFailures.has(loginEmail)) return send({ error: state.loginFailures.get(loginEmail) }, 401);
+      return body.password === "fixture-private-password" ? send({ continue_url: `${base}/login-callback` }) : send({ error: { code: "incorrect_password" } }, 400);
+    }
     if (url.pathname === "/api/accounts/email-otp/validate") return body.code === "001234" ? send({ continue_url: `${base}/login-callback` }) : send({ error: { code: "wrong_email_otp_code" } }, 400);
     if (url.pathname === "/api/accounts/email-otp/resend") return send({});
     if (url.pathname === "/login-callback") { res.setHeader("set-cookie", "__Secure-next-auth.session-token=fixture; Path=/"); return send({}); }
     if (url.pathname === "/api/auth/session") return send({ user: { email: loginEmail }, accessToken: fixtureToken(loginEmail), expires: "2099-01-01T00:00:00Z" });
+    if (state.accountFailures.has(email)) return send({ error: state.accountFailures.get(email) }, 403);
     if (!email || email.startsWith("expired")) return send({}, 401);
     if (url.pathname === "/backend-api/accounts/check/v4-2023-04-27") {
       if (state.failDiscovery) return send({}, 401);

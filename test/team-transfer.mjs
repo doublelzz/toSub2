@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { createCdkVault } from "../src/cdk-vault.mjs";
+import { createTeamWorkspace } from "../src/team-workspace.mjs";
+import { createTeamClient, teamError } from "../src/team-client.mjs";
+import { createTeamFixture, fixtureSession, TEAM_A, TEAM_B } from "./team-fixture.mjs";
+
+const root = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-team-transfer-")), fixture = await createTeamFixture();
+const previousKey = process.env.TOSUB2_ENCRYPTION_KEY;
+process.env.TOSUB2_ENCRYPTION_KEY = crypto.randomBytes(32).toString("base64");
+const vault = await createCdkVault(root), targetEmail = "other-owner@example.com";
+let workspace, failTargetDiscovery = false, loseRemovalResponse = false;
+const loginEmails = [];
+const options = { root, vault, parseText: () => [], refreshRetryDelayMs: 0,
+  runLogin: ({ email }) => { loginEmails.push(email); return { done: Promise.resolve({ session: fixtureSession(email, fixture.base) }) }; },
+  clientFactory: async (input) => {
+    const client = await createTeamClient({ ...input, chatgptBase: fixture.base });
+    if (failTargetDiscovery && input.email === targetEmail) client.discover = async () => { throw teamError("TEAM_NETWORK"); };
+    const remove = client.remove;
+    client.remove = async (...args) => { const result = await remove(...args); if (loseRemovalResponse) { loseRemovalResponse = false; throw teamError("TEAM_NETWORK"); } return result; };
+    return client;
+  } };
+const key = () => crypto.randomUUID();
+const writes = () => fixture.state.requests.filter((row) => row.method !== "GET");
+async function wait() {
+  const until = Date.now() + 5000;
+  while (Date.now() < until) { workspace.tick(3); if (!workspace.query().overview.active && !workspace.activeCount()) return; await new Promise((resolve) => setTimeout(resolve, 10)); }
+  throw new Error("Team transfer fixture did not settle");
+}
+const thirdId = "33333333-3333-4333-8333-333333333333";
+const member = (email, id, role) => ({ id, account_user_id: `membership-${id}`, email, role, name: email, seat_type: "default" });
+fixture.state.spaces.set(thirdId, { name: "Third fixture team", purchased: 5, premium: 0, invites: [], members: [member("owner@example.com", "user-third-owner", "account-owner")] });
+try {
+  workspace = await createTeamWorkspace(options);
+  const text = JSON.stringify(["owner@example.com", targetEmail, "viewer@example.com"].map((email) => fixtureSession(email, fixture.base)));
+  const preview = workspace.preview({ text });
+  const imported = await workspace.importAccounts({ text, digest: preview.digest, requestKey: key() }, "fixture-actor"); await wait();
+  const current = imported.accounts.find((row) => row.email === "owner@example.com"), target = imported.accounts.find((row) => row.email === targetEmail), viewer = imported.accounts.find((row) => row.email === "viewer@example.com");
+  const teamA = workspace.query().rows.find((row) => row.workspaceId === TEAM_A), teamB = workspace.query().rows.find((row) => row.workspaceId === TEAM_B), teamC = workspace.query().rows.find((row) => row.workspaceId === thirdId);
+  const firstBody = { currentAccountId: current.id, targetAccountId: target.id, requestKey: key() };
+  const first = await workspace.transfer(teamA.id, firstBody, "fixture-actor");
+  assert.equal(first.success, true);
+  assert.deepEqual(workspace.detail(teamA.id).team.transferChain, [current.email, target.email]);
+  assert.equal(workspace.detail(teamA.id).team.displayEmail, target.email, "the main management email must follow the new owner");
+  const firstStored = JSON.parse(await fs.readFile(path.join(root, "team-space/state.json"), "utf8")).teams.find((row) => row.id === teamA.id);
+  const beforeSecondMembers = structuredClone(fixture.state.spaces.get(TEAM_B).members);
+  fixture.state.spaces.get(TEAM_B).members.push(member(targetEmail, "user-owner-b2", "account-owner"));
+  fixture.state.spaces.get(thirdId).members.push(member(targetEmail, "user-third-target", "standard-user"));
+  failTargetDiscovery = true;
+  await workspace.queue({ ids: [target.id] }, "fixture-actor"); await wait();
+  failTargetDiscovery = false;
+  const bannedMessage = "You do not have an account because it has been deleted or deactivated.";
+  fixture.state.accountFailures.set(current.email, { code: "account_deactivated", message: bannedMessage });
+  await workspace.queue({ ids: [current.id] }, "fixture-actor"); await wait();
+  assert.equal(workspace.detail(teamB.id).team.status, "failed");
+  assert.equal(workspace.detail(teamB.id).team.errorCode, "TEAM_ACCOUNT_DEACTIVATED");
+  assert.equal(workspace.query().rows.find((row) => row.id === teamB.id).message, bannedMessage);
+  const candidate = workspace.transferAccounts(teamB.id).accounts.find((row) => row.id === target.id);
+  assert.equal(candidate.linked, false); assert.equal(candidate.status, "failed");
+  const beforePreview = writes().length;
+  const secondPreview = await workspace.transferPreview(teamB.id, { currentAccountId: current.id, targetAccountId: target.id });
+  assert.equal(secondPreview.canTransfer, true, "a saved target session must be rechecked for this team, even when last synchronization failed");
+  assert.equal(writes().length, beforePreview, "transfer preview must never promote or remove a real member");
+  assert.equal(workspace.transferAccounts(teamB.id).accounts.find((row) => row.id === target.id).linked, true);
+  assert.equal(workspace.transferAccounts(teamB.id).accounts.find((row) => row.id === target.id).status, "ready");
+  const secondBody = { currentAccountId: current.id, targetAccountId: target.id, requestKey: key() };
+  const second = await workspace.transfer(teamB.id, secondBody, "fixture-actor");
+  assert.equal(second.success, true); assert.equal(second.ownershipTransferred, true);
+  assert.deepEqual(workspace.detail(teamB.id).team.transferChain, [current.email, target.email]);
+  assert.equal(workspace.detail(teamB.id).team.accountId, target.id);
+  assert.equal(workspace.detail(teamC.id).team.message, bannedMessage, "transferring one team must not overwrite the banned account's error in another team");
+  const after = JSON.parse(await fs.readFile(path.join(root, "team-space/state.json"), "utf8"));
+  assert.deepEqual(after.teams.find((row) => row.id === teamA.id), firstStored, "accepting another team must preserve the first team's snapshots and history");
+  assert.equal(after.transfers.filter((row) => row.targetAccountId === target.id && row.status === "completed").length, 2);
+  assert.deepEqual(fixture.state.spaces.get(TEAM_B).members.filter((row) => row.email !== targetEmail), beforeSecondMembers.filter((row) => row.email !== current.email));
+  const afterWrites = writes().length;
+  await workspace.transfer(teamB.id, secondBody, "fixture-actor"); assert.equal(writes().length, afterWrites);
+  const memberPreview = await workspace.transferPreview(teamC.id, { currentAccountId: current.id, targetAccountId: target.id });
+  assert.equal(memberPreview.canTransfer, false); assert.match(memberPreview.reason, /所有者/);
+  await assert.rejects(workspace.transfer(teamC.id, { currentAccountId: current.id, targetAccountId: target.id, requestKey: key() }, "fixture-actor"), /所有者/);
+  assert.equal(workspace.detail(teamC.id).team.accounts.some((row) => row.id === target.id), false, "nonowner targets are not linked by transfer checks");
+  await assert.rejects(workspace.transferPreview(teamC.id, { currentAccountId: current.id, targetAccountId: viewer.id }), { code: "TEAM_NOT_FOUND" });
+  await assert.rejects(workspace.transfer(teamC.id, { currentAccountId: current.id, targetAccountId: current.id, requestKey: key() }, "fixture-actor"), /相同/);
+  assert.equal(writes().length, afterWrites, "rejected targets must not trigger role or membership writes");
+  const beforeSync = fixture.state.requests.length;
+  await workspace.queue({ ids: [workspace.detail(teamA.id).team.accountId] }, "fixture-actor"); await wait();
+  const synchronized = fixture.state.requests.slice(beforeSync);
+  assert.ok(synchronized.length > 0);
+  assert.ok(synchronized.every((row) => row.email === target.email), "all queries after transfer must use the new owner's session");
+  for (const id of [teamA.id, teamB.id]) {
+    const team = workspace.detail(id).team;
+    assert.equal(team.accountId, target.id); assert.equal(team.email, target.email); assert.equal(team.displayAccountId, target.id);
+    assert.equal(team.status, "ready", "the former owner's login failure must not affect a transferred team");
+    assert.ok(synchronized.some((row) => row.workspace === team.workspaceId), "one target account must refresh each team using its own workspace id");
+  }
+  await workspace.queue({ ids: [workspace.detail(teamB.id).team.accountId] }, "fixture-actor", "login"); await wait();
+  assert.deepEqual(loginEmails, [target.email], "updating the transferred team's login must authenticate the new owner");
+  fixture.state.spaces.get(thirdId).members.find((row) => row.email === targetEmail).role = "account-owner";
+  const thirdPreview = await workspace.transferPreview(teamC.id, { currentAccountId: current.id, targetAccountId: target.id });
+  assert.equal(thirdPreview.canTransfer, true, "the new owner's verified authority permits transfer even when the old account cannot log in");
+  loseRemovalResponse = true;
+  const thirdBody = { currentAccountId: current.id, targetAccountId: target.id, requestKey: key() };
+  const uncertain = await workspace.transfer(teamC.id, thirdBody, "fixture-actor");
+  assert.equal(uncertain.verifying, true); assert.equal(uncertain.ownershipTransferred, true);
+  assert.equal(workspace.detail(teamC.id).team.accountId, target.id, "confirmed handover switches management before removal reconciliation");
+  const beforeReconcile = writes().length;
+  await workspace.shutdown(); workspace = await createTeamWorkspace(options);
+  assert.equal(workspace.detail(teamC.id).team.accountId, target.id, "a restart while removal is unconfirmed retains the new manager");
+  await workspace.queue({ ids: [target.id] }, "fixture-actor"); await wait();
+  const reconciled = await workspace.transfer(teamC.id, thirdBody, "fixture-actor");
+  assert.equal(reconciled.success, true); assert.equal(reconciled.ownershipTransferred, true);
+  assert.equal(writes().length, beforeReconcile, "sync confirms a lost removal response without resending the removal");
+  assert.deepEqual(workspace.detail(teamC.id).team.transferChain, [current.email, target.email]);
+  assert.equal(workspace.detail(teamC.id).team.accounts.some((row) => row.id === current.id), false);
+  const formerAccount = workspace.query().rows.find((row) => row.kind === "account" && row.accountId === current.id);
+  assert.equal(formerAccount.errorCode, "TEAM_ACCOUNT_DEACTIVATED"); assert.equal(formerAccount.message, bannedMessage, "removing the former owner preserves its account-level failure reason");
+  assert.deepEqual(workspace.inventory().sort(), imported.accounts.map((row) => row.email).sort());
+  await workspace.shutdown(); workspace = await createTeamWorkspace(options);
+  assert.deepEqual(workspace.detail(teamA.id).team.transferChain, [current.email, target.email]);
+  assert.deepEqual(workspace.detail(teamB.id).team.transferChain, [current.email, target.email]);
+  assert.equal(workspace.detail(teamA.id).team.accountId, target.id);
+  assert.equal(workspace.detail(teamB.id).team.accountId, target.id);
+  assert.equal(workspace.detail(teamC.id).team.accountId, target.id);
+  console.log("Team transfer passed: one target across teams, new-owner sessions for sync/login, failed former owner, independent histories, read-only preview, removal-response recovery and restart persistence");
+} finally {
+  await workspace?.shutdown(); await fixture.close(); await fs.rm(root, { recursive: true, force: true });
+  if (previousKey === undefined) delete process.env.TOSUB2_ENCRYPTION_KEY; else process.env.TOSUB2_ENCRYPTION_KEY = previousKey;
+}

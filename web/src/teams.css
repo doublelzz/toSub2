@@ -58,6 +58,8 @@
 .team-status-success { background: var(--success-soft); color: var(--success); }
 .team-status-warning { background: var(--amber-soft); color: var(--amber); }
 .team-status-neutral { background: var(--surface-subtle); color: var(--muted); border: 1px solid var(--line); }
+.team-status-cell { min-width: 180px; }
+.team-error-message { max-width: 280px; margin: 7px 0 0; color: var(--danger); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; white-space: normal; }
 .team-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; }
 .team-row-actions .text-action { font-size: 12px; min-height: 27px; white-space: nowrap; }
 .team-pagination { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 0; color: var(--muted); font-size: 12px; }

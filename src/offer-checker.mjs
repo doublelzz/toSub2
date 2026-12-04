@@ -1,4 +1,5 @@
 import { authorizationIdentity, sessionIdentity } from "./account-insights.mjs";
+import { accountUnavailable } from "./account-login-errors.mjs";
 
 export const OFFER_LABELS = {
   trial_1m: "Plus 免费试用 1 个月", team_trial_1m: "Team 免费试用 1 个月", half_1m: "Plus 半价 1 个月", half_2m: "Plus 半价 2 个月",
@@ -15,6 +16,7 @@ export const OFFER_ERRORS = {
   token_expired: "登录信息已过期", forbidden: "服务拒绝访问，尚未获得优惠结论",
   rate_limited: "请求过于频繁，请稍后重试", network: "网络请求未完成", invalid_response: "优惠响应异常，尚未获得结论",
   login_failed: "登录未完成，请核对资料或重新输入验证码", cancelled: "检测已停止", timeout: "等待超时，请重试",
+  account_deactivated: "账号已被封禁、删除或停用",
   proxy_connection: "本批次代理连接失败，请检查代理后重试",
   proxy_dns: "代理地址或目标地址无法解析，请检查本批次代理",
   network_dns: "目标地址无法解析，请检查网络",
@@ -26,6 +28,7 @@ export const offerError = (code, retryable = false, stage = "") => Object.assign
 export function offerProtocolFailure(error, stage, proxyConfigured = false) {
   if (error?.offerCode && Object.hasOwn(OFFER_ERRORS, error.offerCode)) return error;
   const message = String(error?.message || "");
+  if (accountUnavailable(message)) return offerError("account_deactivated", false, stage);
   const curlCode = Number(/curl:\s*\((\d+)\)/i.exec(message)?.[1] || 0);
   if (/PROXY_RISK_CONTROL|security-check page/i.test(message)) return offerError("forbidden", false, stage);
   if ([5, 6].includes(curlCode) || /ENOTFOUND|EAI_AGAIN|Could not resolve (?:proxy|host)/i.test(message)) return offerError(proxyConfigured ? "proxy_dns" : "network_dns", false, stage);

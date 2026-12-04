@@ -104,6 +104,16 @@ try {
   const loginImport = await add("password-owner@example.com----fixture-private-password");
   await waitFor(async () => (await call("/api/teams/query", { search: "password-owner" })).data.rows.find((row) => row.status === "no_team"));
   assert.ok(upstream.state.requests.some((row) => row.path === "/api/accounts/password/verify"));
+  const bannedMessage = "You do not have an account because it has been deleted or deactivated. If you believe this was an error, please contact us through our help center at help.openai.com.";
+  upstream.state.loginFailures.set("password-owner@example.com", { code: "account_deactivated", message: bannedMessage });
+  assert.equal((await call(`/api/teams/accounts/${loginImport.result.accounts[0].id}/login`, {})).status, 200);
+  const banned = await waitFor(async () => (await call("/api/teams/query", { search: "password-owner" })).data.rows.find((row) => row.status === "failed"));
+  assert.equal(banned.errorCode, "TEAM_ACCOUNT_DEACTIVATED", "the real login protocol and private runner retain account deactivation");
+  assert.equal(banned.message, bannedMessage, "the concrete upstream login reason reaches the Team list");
+  upstream.state.loginFailures.delete("password-owner@example.com");
+  await call(`/api/teams/accounts/${loginImport.result.accounts[0].id}/login`, {});
+  const recovered = await waitFor(async () => (await call("/api/teams/query", { search: "password-owner" })).data.rows.find((row) => row.status === "no_team"));
+  assert.equal(recovered.errorCode, "", "a successful retry clears the previous account failure");
   const manual = await add(JSON.stringify({ email: "manual@example.com" }));
   const waiting = await waitFor(async () => (await call("/api/teams/state")).data.tasks.find((row) => row.email === "manual@example.com" && row.status === "waiting_input"));
   assert.equal((await call(`/api/teams/accounts/${manual.result.accounts[0].id}/input`, { promptId: "stale-prompt", value: "001234" })).status, 409);

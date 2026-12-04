@@ -13,6 +13,7 @@ import { readMfaSession, writeMfaSession } from "./mfa-session.mjs";
 import { emailRebindStep } from "./email-rebind-protocol.mjs";
 import { describeRebindError, formatRebindDiagnostic, traceRebindTransport } from "./email-rebind-logs.mjs";
 import { checkOffer, offerError, offerIdentity, offerProtocolFailure } from "./offer-checker.mjs";
+import { loginErrorMessage } from "./account-login-errors.mjs";
 import {
   browserIdentityForTlsProfile,
   DEFAULT_TLS_PROFILE,
@@ -828,7 +829,8 @@ async function runOfferProtocol({ chatgptBase, authBase, transport, proxyTemplat
       result = loginOnly ? { session } : await checkOffer(session, email, request);
     }
     send({ type: "result", result });
-  } catch (error) { const failure = offerProtocolFailure(error, error.offerStage || stage, Boolean(proxyTemplate)); send({ type: "error", code: failure.offerCode, retryable: failure.retryable === true, stage: failure.offerStage || stage }); }
+  } catch (error) { const failure = offerProtocolFailure(error, error.offerStage || stage, Boolean(proxyTemplate)); send({ type: "error", code: failure.offerCode, retryable: failure.retryable === true, stage: failure.offerStage || stage,
+    ...(loginOnly ? { loginMessage: loginErrorMessage(error) } : {}) }); }
   finally { console.log = log; channel.close(); }
 }
 
