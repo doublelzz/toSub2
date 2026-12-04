@@ -23,7 +23,9 @@ for (const [status, data, headers, code] of [
   [403, { error: { message: "Forbidden" } }, {}, "TEAM_FORBIDDEN"],
   [403, "<html>challenge</html>", { "cf-mitigated": "challenge" }, "TEAM_CHALLENGE"],
 ]) {
+  const observations = [];
   const client = await createTeamClient({ email: "owner@example.com", session: fixtureSession("owner@example.com", "https://chatgpt.com"),
+    onAccountHealth: (state) => observations.push(state),
     fetcher: async () => new Response(typeof data === "string" ? data : JSON.stringify(data), { status, headers }) });
   try {
     await assert.rejects(client.discover(), (error) => {
@@ -33,6 +35,15 @@ for (const [status, data, headers, code] of [
       assert.doesNotMatch(JSON.stringify(safe), /private_trace|must-not-expose|password\/verify|auth.fixture/);
       return true;
     });
+    assert.deepEqual(observations, code === "TEAM_ACCOUNT_DEACTIVATED" ? ["banned"] : [], "authorization, permission and challenge failures are not evidence of life or a ban");
   } finally { await client.close(); }
+}
+for (const [body, expected] of [["<html>not an authenticated JSON response</html>", []], [{ error: { code: "account_deleted" } }, ["banned"]],
+  [{ accounts: { default: { account: { account_id: "personal-fixture", is_deactivated: true } } } }, ["banned"]],
+  [{ accounts: { default: { account: { account_id: "personal-fixture", plan_type: "free", structure: "personal" } } } }, ["alive"]]]) {
+  const observations = [];
+  const client = await createTeamClient({ email: "owner@example.com", session: fixtureSession("owner@example.com", "https://chatgpt.com"),
+    onAccountHealth: (state) => observations.push(state), fetcher: async () => new Response(typeof body === "string" ? body : JSON.stringify(body), { status: 200 }) });
+  try { await client.discover().catch(() => {}); assert.deepEqual(observations, expected); } finally { await client.close(); }
 }
 console.log("Team login errors passed: concrete deactivation messages, login classification, credential redaction and distinct expired/forbidden/challenge responses");

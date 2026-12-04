@@ -98,14 +98,26 @@ try {
   assert.deepEqual(managementCalls.findLast((entry) => entry.route.endsWith("/transfer-preview")).body, { currentAccountId: third.id, targetAccountId: other.id });
   responseApi = async (route) => {
     assert.equal(route, "query");
-    return { rows: [{ kind: "team", ...managed, accountId: other.id, email: other.email }, { kind: "team", ...managed, id: "first-team", accountId: other.id, email: other.email }], tasks: [], overview: { accounts: 1, teams: 2, active: 0 }, total: 2, page: 1, pages: 1 };
+    return { rows: [{ kind: "team", ...managed, accountId: other.id, email: other.email, accountHealth: { state: "alive", checkedAt: "2026-12-04T02:05:00Z" } },
+      { kind: "team", ...managed, id: "first-team", accountId: third.id, email: third.email, accountHealth: { state: "banned", checkedAt: "2026-12-04T02:06:00Z" } },
+      { kind: "account", id: current.id, accountId: current.id, email: current.email, name: "待识别团队", status: "queued", accountHealth: { state: "unknown", checkedAt: null } }],
+      tasks: [], overview: { accounts: 3, teams: 2, active: 0 }, total: 3, page: 1, pages: 1 };
   };
   await act(async () => root.render(React.createElement(TeamWorkspace, { token: "fixture-token" })));
-  assert.deepEqual([...document.querySelectorAll(".team-table .team-email")].map((element) => element.textContent), [other.email, other.email], "each team's main email must display its current manager, even with old display data");
+  assert.deepEqual([...document.querySelectorAll(".team-table .team-email")].map((element) => element.textContent), [other.email, third.email, current.email], "each team's main email must display its current manager, even with old display data");
   assert.equal(document.querySelectorAll(".team-transfer-chain").length, 2, "former owners remain visible as transfer history");
   assert.deepEqual([...document.querySelectorAll(".team-table .team-error-message")].map((element) => element.textContent), [bannedMessage, bannedMessage], "the Team list displays each account's concrete failure reason");
-  assert.ok([...document.querySelectorAll(".team-table .team-status")].every((element) => element.textContent === "账号已停用"));
-  console.log("Team transfer UI passed: stable selection, new-owner display/refresh/login, concrete banned-account errors and enabled transfer through another owner");
+  assert.deepEqual([...document.querySelectorAll(".team-status-cell .team-status")].map((element) => element.textContent), ["账号已停用", "账号已停用", "排队中"]);
+  const headings = [...document.querySelectorAll(".team-table th")].map((element) => element.textContent);
+  assert.equal(headings.indexOf("母号状态"), headings.indexOf("管理账号") + 1);
+  const healthCells = [...document.querySelectorAll(".team-account-health")];
+  assert.deepEqual(healthCells.map((element) => element.querySelector(".team-status").textContent), ["存活", "已封号", "未检测"]);
+  assert.equal(healthCells[0].querySelector("time").dateTime, "2026-12-04T02:05:00Z");
+  assert.match(healthCells[0].textContent, /2026\/12\/04 10:05/, "detection times must use Asia/Shanghai");
+  assert.match(healthCells[1].textContent, /2026\/12\/04 10:06/);
+  assert.match(healthCells[2].textContent, /上次检测：—/);
+  assert.ok(healthCells[0].querySelector(".team-status-success")); assert.ok(healthCells[1].querySelector(".team-status-danger"));
+  console.log("Team transfer UI passed: stable selection, correct manager/health/time display, banned errors and enabled transfer through another owner");
 } finally {
   await act(async () => root.unmount()); dom.window.close();
   for (const name of ["window", "document", "HTMLElement", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[name];

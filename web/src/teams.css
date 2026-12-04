@@ -26,15 +26,16 @@
 .team-check-filter { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .team-workspace input[type="checkbox"] { accent-color: var(--blue); }
 .team-table-frame { overflow-x: auto; }
-.team-table { min-width: 1020px; width: 100%; }
+.team-table { min-width: 1170px; width: 100%; }
 .team-table th { padding: 13px 13px; font-size: 12px; font-weight: 500; color: var(--muted); background: var(--surface-subtle); white-space: nowrap; }
 .team-table td { padding: 18px 13px; vertical-align: middle; font-size: 12px; }
-.team-table th:first-child { width: 19%; }
-.team-table th:nth-child(2) { width: 20%; }
-.team-table th:nth-child(3), .team-table th:nth-child(4) { width: 8%; }
-.team-table th:nth-child(5) { width: 10%; }
-.team-table th:nth-child(6) { width: 16%; }
-.team-table th:nth-child(7) { width: 9%; }
+.team-table th:first-child { width: 16%; }
+.team-table th:nth-child(2) { width: 18%; }
+.team-table th:nth-child(3) { width: 12%; }
+.team-table th:nth-child(4), .team-table th:nth-child(5) { width: 7%; }
+.team-table th:nth-child(6) { width: 7%; }
+.team-table th:nth-child(7) { width: 13%; }
+.team-table th:nth-child(8) { width: 10%; }
 .team-table th:last-child { width: 10%; }
 .team-table td > small, .team-table .team-identity small { display: block; margin-top: 4px; font-size: 11px; color: var(--muted); line-height: 1.7; }
 .team-identity { display: flex; align-items: center; gap: 10px; }
@@ -57,6 +58,10 @@
 .team-status i { height: 5px; width: 5px; border-radius: 50%; background: currentColor; }
 .team-status-success { background: var(--success-soft); color: var(--success); }
 .team-status-warning { background: var(--amber-soft); color: var(--amber); }
+.team-status-danger { background: var(--danger-soft); color: var(--danger); }
+.team-account-health { display: grid; justify-items: start; gap: 7px; min-width: 140px; }
+.team-account-health small { color: var(--muted); font-size: 11px; line-height: 1.6; }
+.team-account-health time { display: block; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .team-status-neutral { background: var(--surface-subtle); color: var(--muted); border: 1px solid var(--line); }
 .team-status-cell { min-width: 180px; }
 .team-error-message { max-width: 280px; margin: 7px 0 0; color: var(--danger); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; white-space: normal; }

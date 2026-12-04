@@ -34,6 +34,7 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
   state.transfers ??= [];
   for (const team of state.teams) { team.transferHistory ??= []; team.displayAccountId ??= team.transferHistory[0]?.fromAccountId || team.accountIds[0] || null; }
   if (state.version !== 1 || !["accounts", "teams", "requests", "imports", "deletedTeams", "transfers"].every((key) => Array.isArray(state[key]))) throw new Error("Team workspace data is invalid");
+  for (const account of state.accounts) if (!account.health && account.errorCode === "TEAM_ACCOUNT_DEACTIVATED") account.health = { state: "banned", checkedAt: null };
   const active = new Map(), network = new Map(), teamLocks = new Set();
   let closing = false, writes = Promise.resolve();
   const stamp = () => new Date(now()).toISOString();
@@ -59,8 +60,15 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
   for (const transfer of state.transfers) if (["demotion-running", "remove-running"].includes(transfer.status)) { transfer.status = transfer.status === "demotion-running" ? "demotion-unknown" : "remove-unknown"; transfer.message = "服务中断，需先同步核对转让结果"; }
   if (state.accounts.length || state.teams.length || state.requests.length || state.transfers.length) await save();
   const isBusy = (email) => [...active.values(), ...network.values()].some((run) => run.email === teamEmail(email));
+  function accountHealth(account) {
+    const saved = account.health;
+    return { state: ["alive", "banned"].includes(saved?.state) ? saved.state : account.errorCode === "TEAM_ACCOUNT_DEACTIVATED" ? "banned" : "unknown",
+      checkedAt: Number.isFinite(Date.parse(saved?.checkedAt)) ? saved.checkedAt : null };
+  }
+  function recordAccountHealth(account, state) { account.health = { state, checkedAt: stamp() }; }
   function publicAccount(account) {
     return { id: account.id, email: account.email, status: account.status, message: account.message || "", errorCode: account.errorCode || "",
+      accountHealth: accountHealth(account),
       prompt: account.prompt || null, updatedAt: account.updatedAt, source: account.source || "import", hasCredentials: account.hasCredentials,
       busy: isBusy(account.email), canDelete: !deleteBlocked([account]), teamCount: state.teams.filter((row) => row.accountIds.includes(account.id)).length };
   }
@@ -76,7 +84,7 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
     const transferChain = transferHistory.length ? [transferHistory[0].fromEmail, ...transferHistory.map((item) => item.toEmail)] : [displayAccount?.email || account.email];
     const data = snapshot?.subscription || team.lastSubscription || null;
     return { id: team.id, workspaceId: team.workspaceId, name: team.name, planType: team.planType,
-      accountId, email: account.email, accounts: candidates, status: account.status, message: account.message || "", errorCode: account.errorCode || "", stale,
+      accountId, email: account.email, accounts: candidates, status: account.status, message: account.message || "", errorCode: account.errorCode || "", accountHealth: accountHealth(account), stale,
       capabilities: snapshot?.capabilities || { canInvite: false, canRemove: false, roleLabel: "身份待确认" },
       subscription: data, subscriptionStale: !snapshot?.subscription || Boolean(snapshot?.errors?.subscription),
       membersTotal: snapshot?.members?.total ?? null, pendingInvites: snapshot?.invites?.total ?? null,
@@ -236,9 +244,23 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
   async function withClient(account, signal, action) {
     const payload = secret(account);
     teamIdentity(payload.session, account.email);
-    const client = await clientFactory({ session: payload.session, email: account.email, proxyUrl: payload.proxyUrl || "", signal });
-    try { return await action(client); }
-    finally { await client.close(); }
+    let client, observed = false, banned = false;
+    const observe = (state) => {
+      if (signal.aborted || closing || !canUse() || !["alive", "banned"].includes(state)) return;
+      // Parallel snapshot sections cannot overwrite a confirmed ban with a late success.
+      if (banned && state === "alive") return;
+      banned ||= state === "banned"; observed = true;
+      recordAccountHealth(account, state);
+    };
+    try {
+      client = await clientFactory({ session: payload.session, email: account.email, proxyUrl: payload.proxyUrl || "", signal, onAccountHealth: observe });
+      return await action(client);
+    } catch (error) {
+      if (error.code === "TEAM_ACCOUNT_DEACTIVATED" && !banned) observe("banned");
+      throw error;
+    } finally {
+      try { await client?.close(); } finally { if (observed) await save(); }
+    }
   }
   function shareSnapshot(team, account, fresh) {
     if ((!fresh.members || fresh.errors.members) && !fresh.errors.refresh) return;
@@ -353,6 +375,7 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
         const result = await run.handle.done;
         if (!validRun(account, run)) throw teamError("TEAM_CANCELLED");
         teamIdentity(result?.session, account.email); payload.session = result.session;
+        recordAccountHealth(account, "alive");
         account.sessionInvalidated = false;
       }
       if (!validRun(account, run)) throw teamError("TEAM_CANCELLED");
@@ -365,6 +388,7 @@ export async function createTeamWorkspace({ root, vault, parseText, listSources 
       account.errorCode = "";
     })().catch((error) => {
       const safe = publicTeamError(error), loginCode = Object.hasOwn(OFFER_ERRORS, error.offerCode) ? error.offerCode : "";
+      if (!run.controller.signal.aborted && loginCode === "account_deactivated") recordAccountHealth(account, "banned");
       const auth = error.code === "TEAM_AUTH_EXPIRED" || ["authorization_invalid", "token_expired"].includes(error.offerCode);
       account.status = account.sessionInvalidated || auth ? "auth_expired" : run.controller.signal.aborted ? "interrupted" : "failed";
       account.errorCode = account.sessionInvalidated || auth ? "TEAM_AUTH_EXPIRED" : run.controller.signal.aborted ? "TEAM_CANCELLED" : loginCode === "account_deactivated" ? "TEAM_ACCOUNT_DEACTIVATED" : loginCode || safe.code;

@@ -110,10 +110,12 @@ try {
   const banned = await waitFor(async () => (await call("/api/teams/query", { search: "password-owner" })).data.rows.find((row) => row.status === "failed"));
   assert.equal(banned.errorCode, "TEAM_ACCOUNT_DEACTIVATED", "the real login protocol and private runner retain account deactivation");
   assert.equal(banned.message, bannedMessage, "the concrete upstream login reason reaches the Team list");
+  assert.equal(banned.accountHealth.state, "banned"); assert.ok(Number.isFinite(Date.parse(banned.accountHealth.checkedAt)), "a definitive login ban records its detection time");
   upstream.state.loginFailures.delete("password-owner@example.com");
   await call(`/api/teams/accounts/${loginImport.result.accounts[0].id}/login`, {});
   const recovered = await waitFor(async () => (await call("/api/teams/query", { search: "password-owner" })).data.rows.find((row) => row.status === "no_team"));
   assert.equal(recovered.errorCode, "", "a successful retry clears the previous account failure");
+  assert.equal(recovered.accountHealth.state, "alive", "successful login confirms life even when no Team exists");
   const manual = await add(JSON.stringify({ email: "manual@example.com" }));
   const waiting = await waitFor(async () => (await call("/api/teams/state")).data.tasks.find((row) => row.email === "manual@example.com" && row.status === "waiting_input"));
   assert.equal((await call(`/api/teams/accounts/${manual.result.accounts[0].id}/input`, { promptId: "stale-prompt", value: "001234" })).status, 409);

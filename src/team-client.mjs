@@ -129,7 +129,7 @@ function normalizeInvite(row) {
 }
 
 export async function createTeamClient({ session, email, proxyUrl = "", chatgptBase = process.env.CHATGPT_BASE || "https://chatgpt.com", signal,
-  fetcher, transportFactory = (options) => new TlsFingerprintTransport(options), timeoutMs = 30_000 }) {
+  fetcher, transportFactory = (options) => new TlsFingerprintTransport(options), timeoutMs = 30_000, onAccountHealth = () => {} }) {
   const identity = teamIdentity(session, email);
   const base = new URL(chatgptBase);
   if (base.username || base.password || base.search || base.hash || base.pathname !== "/") throw teamError("TEAM_IDENTITY");
@@ -161,7 +161,10 @@ export async function createTeamClient({ session, email, proxyUrl = "", chatgptB
       if ([401, 403].includes(response.status)) {
         let denied;
         try { const raw = await response.text(); if (Buffer.byteLength(raw) <= 4_000_000) denied = JSON.parse(raw); } catch {}
-        if (accountUnavailable(denied)) throw Object.assign(teamError("TEAM_ACCOUNT_DEACTIVATED", response.status), { loginMessage: loginErrorMessage(denied, [identity.accessToken, proxyUrl]) });
+        if (accountUnavailable(denied)) {
+          onAccountHealth("banned");
+          throw Object.assign(teamError("TEAM_ACCOUNT_DEACTIVATED", response.status), { loginMessage: loginErrorMessage(denied, [identity.accessToken, proxyUrl]) });
+        }
       }
       if (response.status === 401) throw teamError("TEAM_AUTH_EXPIRED");
       if (response.status === 403) throw teamError(response.headers?.get?.("cf-mitigated") ? "TEAM_CHALLENGE" : "TEAM_FORBIDDEN", 403);
@@ -172,6 +175,12 @@ export async function createTeamClient({ session, email, proxyUrl = "", chatgptB
       try { const raw = await response.text(); if (Buffer.byteLength(raw) > 4_000_000) throw new Error(); data = JSON.parse(raw); }
       catch { throw teamError("TEAM_RESPONSE", 502, mutation); }
       if (!data || typeof data !== "object" || Array.isArray(data)) throw teamError("TEAM_RESPONSE", 502, mutation);
+      const personal = path === "/backend-api/accounts/check/v4-2023-04-27" && Object.values(data.accounts || {}).find((row) => row?.account?.account_id === identity.accountId);
+      if (accountUnavailable(data.error) || personal?.account?.is_deactivated === true) {
+        onAccountHealth("banned");
+        throw Object.assign(teamError("TEAM_ACCOUNT_DEACTIVATED"), { loginMessage: loginErrorMessage(data, [identity.accessToken, proxyUrl]) });
+      }
+      if (!data.error) onAccountHealth("alive");
       return data;
     } catch (error) {
       if (Object.hasOwn(TEAM_ERRORS, error.code)) throw error;
