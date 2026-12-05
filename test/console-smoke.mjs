@@ -737,6 +737,7 @@ try {
     `base32-password@example.org----ABCDEFGHIJKLMNOP----${mailApiUrl}`,
     "biers.ellipse.case@icloud.com----aBCD2345eFGH6723----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER",
     "dot-password@example.com----r7.UjRUWVVS----JBSWY3DPEHPK3PXP",
+    `odd-hyphen@example.com-----JBSWY3DPEHPK3PXP`,
   ];
   const batchResponse = await fetch(`${baseUrl}/api/jobs/batch`, {
     method: "POST",
@@ -746,7 +747,7 @@ try {
   const batchText = await batchResponse.text();
   assert.equal(batchResponse.status, 201, batchText);
   const batch = JSON.parse(batchText);
-  assert.equal(batch.jobs.length, 13);
+  assert.equal(batch.jobs.length, sourceLines.length);
   batch.jobs
     .filter((item) => !["manual-totp@example.net", "reverse.api-order@example.xyz"].includes(item.email))
     .forEach((item) => assert.equal(item.loginMode, "password"));
@@ -797,12 +798,12 @@ try {
     `base32-password@example.org----ABCDEFGHIJKLMNOP----${mailApiUrl}`,
     "biers.ellipse.case@icloud.com----aBCD2345eFGH6723----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER",
     "dot-password@example.com----r7.UjRUWVVS----JBSWY3DPEHPK3PXP",
+    `odd-hyphen@example.com-----JBSWY3DPEHPK3PXP`,
   ].sort());
 
   const ambiguousBatchLines = [
     `two-emails@example.com----second@example.net----${mailApiUrl}`,
     `comma-url@example.com,${mailApiUrl}?a=1,b=2`,
-    "odd-hyphen@example.com-----JBSWY3DPEHPK3PXP",
     `mixed-delimiter@example.com----password|${mailApiUrl}|JBSWY3DPEHPK3PXP`,
   ];
   for (const text of ambiguousBatchLines) {

@@ -5627,9 +5627,13 @@ function parseSmartAccountLine(line, lineNumber) {
     };
   }
 
-  const parsed = accountDelimiterCandidates(line)
+  const parsedCandidates = accountDelimiterCandidates(line)
     .map((delimiter) => parseAccountLineWithDelimiter(line, delimiter, lineNumber))
     .filter(Boolean);
+  // A password touching a four-hyphen separator takes precedence over the
+  // legacy mixed three/four-hyphen interpretation, which can eat its hyphens.
+  const passwordBoundaryCandidate = parsedCandidates.find((candidate) => candidate.passwordBoundaryAdjusted);
+  const parsed = passwordBoundaryCandidate ? [passwordBoundaryCandidate] : parsedCandidates;
   const ambiguity = parsed.find((candidate) => candidate.ambiguity);
   if (ambiguity) throw httpError(400, `第 ${lineNumber} 行${ambiguity.ambiguity}`);
 
@@ -5762,6 +5766,7 @@ function parseAccountLineWithDelimiter(line, delimiter, lineNumber) {
     score,
     recognizedCount,
     delimiter: delimiter.id,
+    passwordBoundaryAdjusted: split.passwordBoundaryAdjusted === true,
     entry: {
       email: emailRange.value,
       loginMode: password ? "password" : "email_otp",
@@ -5773,7 +5778,10 @@ function parseAccountLineWithDelimiter(line, delimiter, lineNumber) {
 }
 
 function splitHyphenDelimitedLine(line, width) {
-  return splitWithSelectedMatches(line, [...line.matchAll(/-+/g)].flatMap((match) => {
+  const runs = [...line.matchAll(/-+/g)];
+  const emailBoundary = width === 4 ? runs.find((match) => match[0].length >= width && isEmail(line.slice(0, match.index).trim())) : null;
+  let passwordBoundaryAdjusted = false;
+  const matches = runs.flatMap((match, index) => {
     if (match[0].length === width) return [{ index: match.index, value: match[0] }];
     if (match[0].length === width * 2) {
       return [
@@ -5781,8 +5789,27 @@ function splitHyphenDelimitedLine(line, width) {
         { index: match.index + width, value: "-".repeat(width) },
       ];
     }
+    if (width === 4 && match[0].length > width && emailBoundary) {
+      const next = runs.slice(index + 1).find((candidate) => candidate[0].length >= width);
+      const followingField = line.slice(match.index + match[0].length, next?.index ?? line.length).trim();
+      const followsPassword = isTotpSecretCandidate(followingField) || validateMailApiUrl(followingField);
+      if (match === emailBoundary) {
+        passwordBoundaryAdjusted = true;
+        const first = { index: match.index, value: "----" };
+        // email--------2FA is an empty password; any extra hyphens between
+        // these two separators belong to the password (including just "-").
+        return match[0].length > width * 2 && followsPassword
+          ? [first, { index: match.index + match[0].length - width, value: "----" }]
+          : [first];
+      }
+      if (followsPassword) {
+        passwordBoundaryAdjusted = true;
+        return [{ index: match.index + match[0].length - width, value: "----" }];
+      }
+    }
     return [];
-  }));
+  });
+  return { ...splitWithSelectedMatches(line, matches), passwordBoundaryAdjusted };
 }
 
 function splitMixedHyphenDelimitedLine(line) {

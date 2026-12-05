@@ -128,6 +128,7 @@ try {
   assert.equal((await logRows(reusedAfterRestart.directory)).filter((row) => row.event === "logout-start").length, 1);
 
   const formats = await workspace("four-field-import");
+  const boundaryPasswords = ["fixture-password-", "-fixture-password", "-fixture-password-", "--fixture-password--", "---fixture-password---", "-----fixture-password-----", "-"];
   const formatRows = [
     `Format@EXAMPLE.COM----password----${oldSecret}----mailbox@example.com`,
     `mail-api@example.com----password----${oldSecret.toLowerCase()}----https://mail.example.com/inbox`,
@@ -136,8 +137,12 @@ try {
     "legacy-no-key@example.com----pass----word----",
     "no-key@example.com----password--------mailbox@example.com",
     `empty-mail@example.com----password----${oldSecret}----`,
+    ...boundaryPasswords.flatMap((password, index) => [
+      `boundary-${index}@example.com----${password}----${oldSecret}----mailbox@example.com`,
+      `boundary-key-${index}@example.com----${password}----${oldSecret}`,
+    ]),
   ];
-  assert.equal(formats.instance.preview(formatRows.join("\r\n")).count, 7);
+  assert.equal(formats.instance.preview(formatRows.join("\r\n")).count, formatRows.length);
   await formats.instance.importAccounts(formatRows.join("\r\n"));
   assert.deepEqual(await formats.store.load("format@example.com"), { password: "password", totpSecret: oldSecret, proxyUrl: "" });
   assert.equal((await formats.store.load("mail-api@example.com")).totpSecret, oldSecret);
@@ -148,6 +153,11 @@ try {
   assert.equal((await formats.store.load("no-key@example.com")).totpSecret, "");
   assert.deepEqual(await formats.store.load("legacy-no-key@example.com"), { password: "pass----word", totpSecret: "", proxyUrl: "" });
   assert.equal((await formats.store.load("empty-mail@example.com")).totpSecret, oldSecret);
+  for (const [index, password] of boundaryPasswords.entries()) {
+    for (const address of [`boundary-${index}@example.com`, `boundary-key-${index}@example.com`]) {
+      assert.deepEqual(await formats.store.load(address), { password, totpSecret: oldSecret, proxyUrl: "" });
+    }
+  }
   assert.throws(() => formats.instance.preview("invalid-key@example.com----password----bad-key----mailbox@example.com"), /2FA/);
   assert.throws(() => formats.instance.preview(`empty-password@example.com--------${oldSecret}----mailbox@example.com`), /密码/);
   assert.equal((await logRows(formats.directory)).length, 0, "four-field imports only save credentials");
