@@ -52,5 +52,11 @@ try {
   await render({ job: { id: "legacy", email: "legacy@fixture.invalid", status: "canceled" } });
   assert.equal(container.querySelectorAll(".authorization-step").length, 1);
   assert.match(container.querySelector(".authorization-steps").textContent, /已取消/);
+  const expired = { id: "expired", email: "expired@fixture.invalid", status: "reauth_required", lastError: "账号登录失效，需要重新登录后操作" };
+  expired.authorizationProgress = publicAuthorizationProgress(expired);
+  await render({ job: expired });
+  assert.equal(container.querySelector(".row-error")?.textContent, "账号登录失效，需要重新登录后操作");
+  assert.equal(container.textContent.includes("本次操作未完成，请重试"), false);
+  assert.equal(container.querySelector(".inline-input"), null);
   console.log("Authorization progress UI passed (ordinary log suppression, inline verification, administrator logs and legacy state).");
 } finally { await act(() => root.unmount()); dom.window.close(); }

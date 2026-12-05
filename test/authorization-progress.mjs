@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { authorizationMessage, ordinaryAuthorizationResponse, publicAuthorizationProgress, recordAuthorizationOutput, resetAuthorizationProgress, restoreAuthorizationProgress } from "../src/authorization-progress.mjs";
+import { LOGIN_EXPIRED_MESSAGE, loginSessionExpired } from "../src/account-login-errors.mjs";
 
 const job = { id: "fixture", email: "steps@fixture.invalid", status: "queued", attempt: 1, queuedMode: "full" };
 resetAuthorizationProgress(job, "full");
@@ -53,5 +54,16 @@ assert.equal(JSON.stringify(ordinary).includes("https://"), false);
 assert.equal(fullJob.lastError, raw, "ordinary projections leave administrator diagnostics intact");
 assert.match(authorizationMessage("邮箱验证码错误，HTTP 400"), /邮箱验证码/);
 assert.match(authorizationMessage("短信收码超时"), /重发.*更换手机号/);
+for (const reason of ["Your sign-in session is no longer valid. Please start over to continue.", '{"error":{"code":"invalid_state"}}', "invalid_auth_step", LOGIN_EXPIRED_MESSAGE]) {
+  assert.equal(loginSessionExpired(reason), true);
+  assert.equal(authorizationMessage(reason), LOGIN_EXPIRED_MESSAGE);
+}
+assert.equal(loginSessionExpired('HTTP 400 {"error":{"message":"unexpected channel field"}}'), false);
+assert.equal(loginSessionExpired('phone_number_in_use: phone number already in use'), false);
+const expired = { id: "expired", email: "expired@fixture.invalid", status: "reauth_required", lastError: LOGIN_EXPIRED_MESSAGE };
+expired.authorizationProgress = publicAuthorizationProgress(expired);
+assert.equal(expired.authorizationProgress.summary, LOGIN_EXPIRED_MESSAGE);
+assert.equal(expired.authorizationProgress.message, LOGIN_EXPIRED_MESSAGE);
+assert.equal(ordinaryAuthorizationResponse(expired).lastError, LOGIN_EXPIRED_MESSAGE);
 assert.equal(restoreAuthorizationProgress({ version: 1, phase: "arbitrary", done: [] }), null);
 console.log("Authorization progress passed (milestones, split output, verification branches, retries, restore, legacy tasks, isolated operations and ordinary diagnostics).");

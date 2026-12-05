@@ -13,7 +13,7 @@ import { readMfaSession, writeMfaSession } from "./mfa-session.mjs";
 import { emailRebindStep } from "./email-rebind-protocol.mjs";
 import { describeRebindError, formatRebindDiagnostic, traceRebindTransport } from "./email-rebind-logs.mjs";
 import { checkOffer, offerError, offerIdentity, offerProtocolFailure } from "./offer-checker.mjs";
-import { loginErrorMessage } from "./account-login-errors.mjs";
+import { LOGIN_EXPIRED_MESSAGE, loginSessionExpired, loginErrorMessage } from "./account-login-errors.mjs";
 import {
   browserIdentityForTlsProfile,
   DEFAULT_TLS_PROFILE,
@@ -2119,9 +2119,6 @@ async function bindPhoneIfNeeded(client, options, current, addPhoneUrl) {
 
       const sent = await trySendPhoneOtp(client, options.authBase, phone, addPhoneReferer);
       if (!sent.ok) {
-        if (isInvalidPhoneAuthorizationStepError(sent.message)) {
-          throw new Error(sent.message);
-        }
         console.log(`[warn] Could not send SMS to ${phone}: ${sent.message}`);
         console.log("[info] Enter another phone number, or q to quit.");
         continue;
@@ -2168,6 +2165,7 @@ async function bindPhoneIfNeeded(client, options, current, addPhoneUrl) {
       await persistPhoneOutcome(phoneContext, validated.uncertain ? "unknown" : "rejected", pendingEvidence);
       if (phoneContext) console.log(`[phone-verification-evidence] ${validated.uncertain ? "unknown" : "rejected"}`);
       if (phoneContext && validated.uncertain) throw new Error("PHONE_VALIDATION_UNCERTAIN: Phone verification must be reconciled before another number is requested");
+      if (loginSessionExpired(validated.message)) throw phoneLoginExpiredError(validated.message);
       if (isExpiredCheckpointError(new Error(validated.message))) {
         throw new Error(validated.message);
       }
@@ -2184,6 +2182,7 @@ async function trySendPhoneOtp(client, authBase, phone, referer) {
     channel: "sms",
   });
   if (primary.ok) return primary;
+  if (loginSessionExpired(primary.message)) throw phoneLoginExpiredError(primary.message);
 
   if (shouldRetryAddPhoneWithoutChannel(primary.message)) {
     const fallback = await postAddPhoneSend(client, authBase, phone, referer, {
@@ -2193,6 +2192,7 @@ async function trySendPhoneOtp(client, authBase, phone, referer) {
       console.log("[info] add-phone/send accepted without channel field.");
       return fallback;
     }
+    if (loginSessionExpired(fallback.message)) throw phoneLoginExpiredError(fallback.message);
     return {
       ok: false,
       message: `${primary.message}; fallback without channel also failed: ${fallback.message}`,
@@ -2719,6 +2719,8 @@ async function removeProtocolCheckpoint(checkpointPath) {
 }
 
 function isExpiredCheckpointError(error) {
+  // Phone binding must stop for explicit user action, rather than restart login.
+  if (error?.code === "AUTH_LOGIN_EXPIRED") return false;
   if (isCodexEmailVerificationRequired(error?.message)) return false;
   return /CHECKPOINT_INVALID|SESSION_SELECTION_INVALID|CODEX_AUTH_LOGIN_REQUIRED|TOTP_ACCESS_TOKEN_MISSING|invalid_state|no longer valid|session.+(?:invalid|expired)|expired.+session/i.test(
     String(error?.message || ""),
@@ -2734,12 +2736,10 @@ function shouldRetryAddPhoneWithoutChannel(message) {
   );
 }
 
-function isInvalidPhoneAuthorizationStepError(message) {
-  const text = String(message || "");
-  return (
-    text.includes("/api/accounts/add-phone/send")
-    && /(?:invalid_auth_step|Invalid authorization step)/i.test(text)
-  );
+function phoneLoginExpiredError(message) {
+  const error = new Error(`AUTH_LOGIN_EXPIRED: ${LOGIN_EXPIRED_MESSAGE}；${message}`);
+  error.code = "AUTH_LOGIN_EXPIRED";
+  return error;
 }
 
 function securityCheckRequiredError() {

@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { LOGIN_EXPIRED_MESSAGE } from "../src/account-login-errors.mjs";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tosub2-sms-provider-"));
@@ -123,7 +124,15 @@ await listen(smsServer);
 
 const consolePort = await findAvailablePort();
 const baseUrl = `http://127.0.0.1:${consolePort}`;
-const child = spawn(process.execPath, [path.join(projectRoot, "src", "console-server.mjs"), "--host", "127.0.0.1", "--port", String(consolePort)], {
+const runnerPath = path.join(outputRoot, "isolated-console.mjs");
+await fs.writeFile(runnerPath, `
+import { createConsoleWorkspace } from ${JSON.stringify(new URL("../src/console-server.mjs", import.meta.url).href)};
+import { startCdkServer } from ${JSON.stringify(new URL("../src/cdk-server.mjs", import.meta.url).href)};
+const app = await startCdkServer({ createWorkspace: createConsoleWorkspace, emailVerification: false, listen: false });
+await new Promise(resolve => app.server.listen(${consolePort}, "127.0.0.1", resolve));
+process.once("SIGTERM", () => void app.close());
+`);
+const child = spawn(process.execPath, [runnerPath], {
   cwd: projectRoot,
   env: {
     ...process.env,
@@ -290,6 +299,49 @@ try {
   assert.ok(smsActions.some((item) => item.action === "setStatus" && item.status === "6"));
   assert.ok(smsActions.some((item) => item.action === "getNumber" && item.maxPrice === "0.42"));
   assert.ok(smsActions.some((item) => item.action === "getNumber" && item.providerIds === "3301"));
+
+  for (const variant of ["warn", "split", "code"]) {
+    const before = smsActions.length;
+    const response = await fetch(`${baseUrl}/api/jobs`, {
+      method: "POST", headers, body: JSON.stringify({ email: `session-expired-${variant}@example.com` }),
+    });
+    assert.equal(response.status, 201);
+    const { job } = await response.json();
+    await waitForJob(headers, job.id, value => value.status === "phone");
+    const number = await fetch(`${baseUrl}/api/jobs/${job.id}/sms-number`, {
+      method: "POST", headers, body: JSON.stringify({ providerId: "smsbower", config: {
+        apiKey: "test-api-key", service: "dr", country: "1001", maxPrice: "0.42", providerIds: "3301", maxRotationAttempts: "3", rotationIntervalSeconds: "0.02",
+      } }),
+    });
+    assert.equal(number.status, 200);
+    const stopped = await waitForJob(headers, job.id, value => value.status === "reauth_required" && !value.smsAutoRetrying);
+    assert.equal(stopped.prompt, LOGIN_EXPIRED_MESSAGE);
+    assert.equal(stopped.lastError, LOGIN_EXPIRED_MESSAGE);
+    assert.equal(stopped.authorizationProgress.message, LOGIN_EXPIRED_MESSAGE);
+    assert.equal(stopped.restartRequired, true);
+    assert.equal(stopped.canResume, false);
+    assert.equal(stopped.canStartPhoneBinding, false);
+    assert.equal(stopped.autoRepairEligible, false);
+    assert.equal(stopped.currentPhone, null);
+    assert.equal(stopped.smsAutoRetrying, false);
+    await delay(150);
+    const actions = smsActions.slice(before);
+    assert.equal(actions.filter(item => item.action === "getNumber").length, 1, `${variant}: must stop before buying another number`);
+    assert.equal(actions.filter(item => item.action === "getStatus").length, 0, `${variant}: must stop SMS polling`);
+    assert.equal(actions.filter(item => item.action === "setStatus" && item.status === "8").length, 1, `${variant}: release the rejected activation`);
+    const stable = await waitForJob(headers, job.id, value => value.status === "reauth_required");
+    assert.equal(stable.prompt, LOGIN_EXPIRED_MESSAGE, "buffered phone prompts cannot overwrite the stopped state");
+    if (variant === "warn") {
+      const retry = await fetch(`${baseUrl}/api/jobs/${job.id}/retry`, { method: "POST", headers, body: "{}" });
+      assert.equal(retry.status, 200);
+      await waitForJob(headers, job.id, value => value.status === "phone");
+      const execution = await fetch(`${baseUrl}/api/jobs/${job.id}/logs`, { headers }).then(value => value.json());
+      assert.equal((execution.logs.match(/\[1\/5\] Start ChatGPT web login/g) || []).length, 2,
+        "manual retry must start a fresh login instead of restoring the expired checkpoint");
+      assert.doesNotMatch(execution.logs, /\[resume\] Continue saved login flow/);
+      await fetch(`${baseUrl}/api/jobs/${job.id}/cancel`, { method: "POST", headers, body: "{}" });
+    }
+  }
 
   const completedOrderCount = smsActions.filter((item) => item.action === "setStatus" && item.status === "6").length;
   const releasedOrderCount = smsActions.filter((item) => item.action === "setStatus" && item.status === "8").length;

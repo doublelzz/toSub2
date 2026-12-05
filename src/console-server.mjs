@@ -32,6 +32,7 @@ import { createSmsProvider, publicSmsProviderDefinitions } from "./sms-providers
 import { DEFAULT_TLS_PROFILE, DirectTlsProfileProbe, proxySupportsSessionRotation } from "./tls-transport.mjs";
 import { createProxyPool } from "./proxy-pool.mjs";
 import { ordinaryAuthorizationResponse, publicAuthorizationProgress, recordAuthorizationOutput, resetAuthorizationProgress, restoreAuthorizationProgress } from "./authorization-progress.mjs";
+import { LOGIN_EXPIRED_MESSAGE, loginSessionExpired } from "./account-login-errors.mjs";
 
 const MAX_ACTIVE_JOBS = 20;
 const MAX_BATCH_JOBS = 500;
@@ -1340,6 +1341,7 @@ async function savePhoneOptions(job, options) {
 }
 
 function canStartPhoneBinding(job) {
+  if (job.status === "reauth_required" || job.restartRequired) return false;
   return !job.child && ["failed", "canceled", "reauth_required", "resume_available", "phone_skipped", "login_ready"].includes(job.status)
     && phoneVerificationStatus(job) !== "verified"
     && (job.loginCheckpointAvailable || job.accountSessionAvailable || job.status === "phone_skipped");
@@ -1829,6 +1831,10 @@ async function retryJob(job, options = {}) {
   }
   await assertSavedSmsSetupAllowed(job);
   const retryingSecurityCheck = Boolean(job.securityCheckRequired);
+  if (job.status === "reauth_required" || job.restartRequired) {
+    await removePrivateFile(job.checkpointPath);
+    job.loginCheckpointAvailable = false;
+  }
   await updateExecutionProxy(job, options, { preserveCheckpoint: true });
   const resumingCheckpoint = await fileExists(job.checkpointPath);
   stopMailPolling(job);
@@ -2288,6 +2294,9 @@ function consumeOutput(job, rawText) {
   job.logs = `${job.logs}${text}`.slice(-MAX_LOG_CHARS);
   const scan = `${job.parserTail}${text}`;
   job.parserTail = scan.slice(-2_000);
+  const completeScan = scan.slice(0, scan.lastIndexOf("\n") + 1);
+  // A stopped process can still flush buffered prompts before its close event.
+  if (job.status === "reauth_required") return;
   if (scan.includes("[phone-skipped]")) job.phoneBindingSkipped = true;
   if (scan.includes(`[sub2api-authorization-pending] ${CODEX_EMAIL_VERIFICATION_REQUIRED}`)) {
     job.sub2ApiAuthorizationError = CODEX_EMAIL_VERIFICATION_REQUIRED;
@@ -2403,9 +2412,8 @@ function consumeOutput(job, rawText) {
     return;
   }
 
-  const sessionErrorLines = [...scan.matchAll(/^\[error\]\s*([^\r\n]+)/gim)];
-  const latestSessionError = sessionErrorLines.at(-1)?.[1] || "";
-  if (/Your sign-in session is no longer valid|["']code["']\s*:\s*["'](?:invalid_state|invalid_auth_step)["']|Invalid authorization step/i.test(latestSessionError)) {
+  const sessionErrorLines = [...completeScan.matchAll(/\[(?:error|warn)\]\s*([^\r\n]+)/gi)];
+  if (sessionErrorLines.some(([, message]) => loginSessionExpired(message))) {
     if (job.runMode === "totp_setup") {
       job.totpSetupError = "设置 2FA 时登录状态失效，请稍后重试";
       touch(job);
@@ -2416,7 +2424,7 @@ function consumeOutput(job, rawText) {
       touch(job);
       return;
     }
-    requireReauthorization(job, "当前登录状态已经失效，继续更换手机号也无法发送验证码");
+    requireReauthorization(job);
     return;
   }
 
@@ -2482,7 +2490,7 @@ function consumeOutput(job, rawText) {
     if (job.smsOrderId && job.smsNumber === job.currentPhone) void beginSmsPolling(job);
   }
 
-  const sendFailures = [...scan.matchAll(/\[warn\] Could not send SMS to (\+\d+):\s*([^\r\n]+)/g)];
+  const sendFailures = [...completeScan.matchAll(/\[warn\] Could not send SMS to (\+\d+):\s*([^\r\n]+)/g)];
   if (sendFailures.length) {
     const latest = sendFailures.at(-1);
     job.currentPhone = latest[1];
@@ -2560,7 +2568,7 @@ function consumeOutput(job, rawText) {
   if (scan.includes("[ok] Account password added and saved securely")) {
     setStage(job, "finalizing", "密码已添加，正在安全保存新密码");
   }
-  const errorMatches = [...scan.matchAll(/\[error\]\s*([^\r\n]+)/g)];
+  const errorMatches = [...completeScan.matchAll(/\[error\]\s*([^\r\n]+)/g)];
   if (errorMatches.length) {
     const errorMessage = extractResponseMessage(errorMatches.at(-1)[1]);
     if (job.runMode === "totp_setup") {
@@ -2694,17 +2702,23 @@ function finishProxyRiskRetries(job, message) {
   scheduleQueuedJobs();
 }
 
-function requireReauthorization(job, message) {
+function requireReauthorization(job) {
   if (isTerminalStatus(job.status)) return;
   stopMailPolling(job);
-  releaseSmsNumber(job, "idle");
+  stopSmsPolling(job);
   job.status = "reauth_required";
-  job.prompt = "登录状态已失效，需要重新授权";
-  job.lastError = message;
+  releaseSmsNumber(job, "idle");
+  job.pendingSmsSetup = null;
+  job.prompt = LOGIN_EXPIRED_MESSAGE;
+  job.lastError = LOGIN_EXPIRED_MESSAGE;
+  job.currentPhone = null;
   job.phoneError = null;
+  job.loginCheckpointAvailable = false;
   job.restartRequired = true;
+  appendJobLog(job, `[auth] ${LOGIN_EXPIRED_MESSAGE}；已停止本次任务和自动取号。\n`);
   job.child?.kill("SIGTERM");
   touch(job);
+  void saveJobMetadata(job).catch(() => {});
 }
 
 function requireBrowserSecurityCheck(job) {
@@ -4575,6 +4589,7 @@ function isAutoRepairCoolingDown(job) {
 }
 
 function getAutoRepairEligibility(job) {
+  if (job.status === "reauth_required") return { eligible: false, reason: LOGIN_EXPIRED_MESSAGE };
   if (job.autoRepairBlocked) return { eligible: false, reason: "账号已确认封禁、删除或永久停用" };
   if (!job.lastAuthAutomated) return { eligible: false, reason: job.lastAuthAutomationReason || "上次授权不是全自动完成" };
   const requirements = job.lastAuthRequirements || {};
@@ -5195,7 +5210,7 @@ async function syncCompletedOutputs(force = false) {
         passwordAddError: operation?.passwordAddError || metadata.password_add_error || null,
         passwordAddedAt: metadata.password_added_at || null, pendingNewPassword: null,
         totpSetupResumesAuthorization: false, passwordAddResumesAuthorization: false,
-        loginCheckpointAvailable: checkpoint, securityCheckRequired: Boolean(metadata.security_check_required),
+        loginCheckpointAvailable: status !== "reauth_required" && checkpoint, securityCheckRequired: Boolean(metadata.security_check_required),
         ...newSmsState(), ...restoredSmsState(metadata),
         ...(recoveredWebSession ? { accountSessionAvailable: true } : {}),
       });

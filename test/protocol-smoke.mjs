@@ -273,14 +273,32 @@ try {
   ], [
     { pattern: /Email OTP \(r=resend/, value: "123456" },
     { pattern: /Phone number, E\.164 format/, value: "+60111111111" },
-    { pattern: /Enter another phone number/, value: "+60122222222" },
-    { pattern: /Phone OTP \(r=resend/, value: "654321" },
   ]);
-  assert.equal(phoneInvalidStateLogin.code, 0, processFailure("ordinary phone 400 handling", phoneInvalidStateLogin));
-  assert.match(phoneInvalidStateLogin.output, /Could not send SMS to \+60111111111/);
+  assert.equal(phoneInvalidStateLogin.code, 1, processFailure("expired phone login session", phoneInvalidStateLogin));
+  assert.match(phoneInvalidStateLogin.output, /AUTH_LOGIN_EXPIRED/);
+  assert.match(phoneInvalidStateLogin.output, /账号登录失效，需要重新登录后操作/);
+  assert.doesNotMatch(phoneInvalidStateLogin.output, /Enter another phone number|\[auth-expired\]/);
+  assert.equal((phoneInvalidStateLogin.output.match(/\[1\/5\] Start ChatGPT web login/g) || []).length, 1,
+    "an expired phone session must not restart account login automatically");
   assert.doesNotMatch(phoneInvalidStateLogin.output, /\[security-check-required\]/);
   assert.doesNotMatch(phoneInvalidStateLogin.output, /\[proxy-risk-retry\]/);
-  assert.equal(await fileExists(phoneInvalidStateOutputPath), true);
+  assert.equal(await fileExists(phoneInvalidStateOutputPath), false);
+
+  const expiredSessionOutputPath = path.join(tempRoot, "expired-session-sub2api.json");
+  const expiredSessionLogin = await runNode([
+    path.join(projectRoot, "src", "protocol-login.mjs"), "--email", "security-check@example.com",
+    "--chatgpt-base", baseUrl, "--auth-base", baseUrl, "--output-mode", "sub2api",
+    "--sub2api-out", expiredSessionOutputPath, "--verbose",
+  ], [
+    { pattern: /Email OTP \(r=resend/, value: "123456" },
+    { pattern: /Phone number, E\.164 format/, value: "+60111111111" },
+  ]);
+  assert.equal(expiredSessionLogin.code, 1, processFailure("HTTP 409 login session expiry", expiredSessionLogin));
+  assert.match(expiredSessionLogin.output, /AUTH_LOGIN_EXPIRED/);
+  assert.equal((expiredSessionLogin.output.match(/> POST .*\/api\/accounts\/add-phone\/send/g) || []).length, 1,
+    "an explicit invalid_state response must stop before retrying without channel");
+  assert.doesNotMatch(expiredSessionLogin.output, /Enter another phone number|\[auth-expired\]/);
+  assert.equal(await fileExists(expiredSessionOutputPath), false);
 
   const phoneChangeInvalidStepOutputPath = path.join(tempRoot, "phone-change-invalid-step-sub2api.json");
   const phoneChangeInvalidStepLogin = await runNode([

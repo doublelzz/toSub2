@@ -1,3 +1,10 @@
+export const LOGIN_EXPIRED_MESSAGE = "账号登录失效，需要重新登录后操作";
+
+export function loginSessionExpired(value) {
+  const message = typeof value === "string" ? value : value instanceof Error ? value.message : JSON.stringify(value || {});
+  return /\b(?:AUTH_LOGIN_EXPIRED|invalid_state|invalid_auth_step|invalid_session|session_expired)\b|sign-in session is no longer valid|Invalid authorization step|session[^\r\n]{0,80}(?:expired|invalid|no longer valid)|expired[^\r\n]{0,40}session|(?:账号登录|登录状态).*(?:失效|过期)|授权.*过期|reauth/i.test(message);
+}
+
 // Only extract the upstream user-facing message, never a full response or request trace.
 export function accountUnavailable(value) {
   const message = typeof value === "string" ? value : value instanceof Error ? value.message : JSON.stringify(value || {});

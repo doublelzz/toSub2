@@ -171,6 +171,31 @@ try {
     return;
   }
 
+  if (/^session-expired-(?:warn|split|code)@example\.com$/.test(args.email)) {
+    const checkpointPath = args.resumeCheckpoint || args.checkpoint;
+    const resumed = checkpointPath && await fileExists(checkpointPath);
+    console.log(resumed ? "[resume] Continue saved login flow from phone_required." : "[1/5] Start ChatGPT web login");
+    if (checkpointPath) {
+      await fs.mkdir(path.dirname(checkpointPath), { recursive: true });
+      await fs.writeFile(checkpointPath, JSON.stringify({ version: 1, stage: "phone_required", email: args.email, cookies: [] }));
+      console.log("[checkpoint] Saved verified email login state.");
+    }
+    const phone = await rl.question("Phone number, E.164 format (p=quit): ");
+    const reason = args.email === "session-expired-code@example.com"
+      ? '{ "error": { "code": "invalid_state" } }'
+      : '{ "error": { "message": "Your sign-in session is no longer valid. Please start over to continue.", "code": "invalid_state" } }';
+    const warning = `[warn] Could not send SMS to ${phone}: POST https://auth.openai.com/api/accounts/add-phone/send failed with HTTP 409: ${reason}\n`;
+    if (args.email === "session-expired-split@example.com") {
+      const split = warning.indexOf("no longer valid") + 7;
+      process.stdout.write(warning.slice(0, split));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      process.stdout.write(warning.slice(split));
+    } else process.stdout.write(warning);
+    console.log("[info] Enter another phone number, or q to quit.");
+    await rl.question("Phone number, E.164 format (p=quit): ");
+    return;
+  }
+
   if (args.email === "retry@example.com") {
     const attemptPath = `${args.sub2apiOut}.attempt`;
     let attempt = 0;
@@ -194,7 +219,7 @@ try {
     const firstPhone = await rl.question("Phone number, E.164 format (p=quit): ");
     console.log(
       `[warn] Could not send SMS to ${firstPhone}: HTTP 409: ` +
-      `{ "error": { "message": "Your sign-in session is no longer valid. Please start over to continue.", "code": "invalid_state" } }; ` +
+      `{ "error": { "message": "unexpected channel field" } }; ` +
       `fallback without channel also failed: HTTP 400: ` +
       `{ "error": { "message": "We've detected suspicious behavior from phone numbers similar to yours.", "code": "phone_suspicious_behavior" } }`,
     );

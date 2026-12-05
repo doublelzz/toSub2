@@ -1,3 +1,5 @@
+import { LOGIN_EXPIRED_MESSAGE, loginSessionExpired } from "./account-login-errors.mjs";
+
 const STEPS = [
   ["login", "登录账号"], ["insights", "检测账号信息"],
   ["authorize", "完成授权"], ["save", "保存授权文件"],
@@ -8,12 +10,12 @@ const WAITING = new Set(["password", "email_otp", "mfa_otp", "totp_setup_otp", "
 export function authorizationMessage(value, fallback = "本次操作未完成，请重试") {
   const text = String(value || "");
   if (!text) return null;
+  if (loginSessionExpired(text)) return LOGIN_EXPIRED_MESSAGE;
   const rules = [
     [/邮箱验证码.*(?:错误|失效)|email.*(?:otp|code).*(?:invalid|expired)/i, "邮箱验证码错误或已失效，请重新输入或重发"],
     [/密码.*(?:错误|不正确)|invalid.*password|incorrect.*password/i, "账号密码错误，请更新密码后重试"],
     [/短信.*(?:超时|未收到)|收码超时|sms.*timeout/i, "收码超时，可重发验证码或更换手机号"],
     [/验证码.*(?:错误|失效)|otp.*(?:invalid|expired)/i, "验证码错误或已失效，请重新输入或重发"],
-    [/登录状态.*失效|授权.*过期|invalid_state|session.*(?:expired|invalid)|reauth/i, "登录状态已失效，请重新登录"],
     [/安全校验|security.check|captcha|challenge_required/i, "需要额外安全验证，可稍后手动重试"],
     [/停用|封禁|deactivated|account_disabled/i, "账号当前不可用，请检查账号状态"],
     [/余额不足|次数不足|余额.*不足/i, "可用次数不足，请补充次数后重试"],
@@ -88,7 +90,7 @@ export function publicAuthorizationProgress(job) {
   else if (job.status === "phone_skipped") { phase = "authorize"; summary = "待接码，点击开始接码继续授权"; }
   else if (job.status === "login_ready") summary = "登录已完成，可以继续授权";
   else if (job.status === "resume_available") summary = "流程可继续，点击继续流程恢复授权";
-  else if (job.status === "reauth_required") summary = "登录状态已失效，请重新登录";
+  else if (job.status === "reauth_required") summary = LOGIN_EXPIRED_MESSAGE;
   else if (job.status === "canceled") summary = "本次操作已取消，可以继续或重试";
   else if (job.status === "failed") summary = authorizationMessage(job.lastError, "本次授权未完成，请重试");
   else if (job.accountInsightsDetecting || job.status === "checking_account") { phase = "insights"; summary = "正在检测账号信息"; }
@@ -111,7 +113,8 @@ export function publicAuthorizationProgress(job) {
   if (auxiliary) { definitions = [auxiliary]; phase = auxiliary[0]; }
   // Legacy records have no per-step evidence: show only their known current state.
   else if (!saved) definitions = [["current", "当前状态"]];
-  const message = job.status === "failed" ? null : authorizationMessage(job.phoneError || job.smsError || job.mailApiError || job.totpSetupError || job.passwordAddError);
+  const message = job.status === "reauth_required" ? LOGIN_EXPIRED_MESSAGE
+    : job.status === "failed" ? null : authorizationMessage(job.phoneError || job.smsError || job.mailApiError || job.totpSetupError || job.passwordAddError);
   return { summary, message, current: auxiliary ? phase : saved ? phase : "current", steps: definitions.map(([id, label]) => {
     let stepState = "pending";
     let detail = null;
