@@ -21,6 +21,14 @@ const oldSecret = "JBSWY3DPEHPK3PXP";
 const newSecret = "NB2W45DFOIZAQWER";
 const jobDir = path.join(root, id);
 const protocolScript = path.join(root, "mock-mfa.mjs");
+const serverScript = path.join(root, "isolated-console.mjs");
+await fs.writeFile(serverScript, `
+import { createConsoleWorkspace } from ${JSON.stringify(new URL("../src/console-server.mjs", import.meta.url).href)};
+import { startCdkServer } from ${JSON.stringify(new URL("../src/cdk-server.mjs", import.meta.url).href)};
+const app = await startCdkServer({ createWorkspace: createConsoleWorkspace, emailVerification: false, listen: false });
+app.server.listen(Number(process.argv[2]), '127.0.0.1');
+process.on('SIGTERM', async () => { await app.close(); process.exit(0); });
+`);
 await fs.mkdir(jobDir);
 await fs.writeFile(path.join(jobDir, "sub2api-import-oauth.json"), JSON.stringify({
   type: "sub2api-data", version: 1, accounts: [{ credentials: { email } }],
@@ -225,7 +233,7 @@ function request(action, body) {
   });
 }
 async function startServer() {
-  child = spawn(process.execPath, [path.join(projectRoot, "src", "console-server.mjs"), "--port", String(port)], {
+  child = spawn(process.execPath, [serverScript, String(port)], {
     cwd: projectRoot, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, LOCALAPPDATA: path.join(root, "test-local-appdata"), ONBOARDING_OUTPUT_ROOT: root, ONBOARDING_PROTOCOL_SCRIPT: protocolScript },
   });

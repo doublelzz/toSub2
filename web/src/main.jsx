@@ -455,6 +455,19 @@ function App({ auth }) {
     && selectedJobs.length <= 500 && selectedJobs.every((job) => job.canRebindEmail);
   const canLogoutSelected = selectedJobs.length > 0 && selectedJobs.length === selectedJobIds.size
     && selectedJobs.length <= 500 && selectedJobs.every((job) => job.canLogoutDevices);
+  const canChangeMfaSelected = selectedJobs.length > 0 && selectedJobs.length === selectedJobIds.size
+    && selectedJobs.length <= 500 && selectedJobs.every((job) => job.canChangeMfa);
+
+  async function changeSelectedMfa() {
+    if (!canChangeMfaSelected || batchAction) return;
+    if (!window.confirm(`为所选 ${selectedJobs.length} 个账号批量修改 2FA？将复用已有登录会话，成功后同步新密钥到账号资料。`)) return;
+    setBatchAction("change-mfa");
+    try {
+      const result = await apiFetch(token, "/api/jobs/change-mfa-batch", { method: "POST", body: JSON.stringify({ ids: [...selectedJobIds] }) });
+      setError(""); setSelectedJobIds(new Set()); showStartedMfa(result.accountId);
+    } catch (failure) { setError(failure.message); }
+    finally { setBatchAction(""); }
+  }
 
   async function logoutSelectedDevices() {
     if (!canLogoutSelected || batchAction) return;
@@ -1341,6 +1354,11 @@ function App({ auth }) {
               </button>
             </div>
             <div className="bulk-actions">
+              {features.mfaChange && <button type="button" className="secondary-button bulk-button" onClick={changeSelectedMfa}
+                disabled={!canChangeMfaSelected || Boolean(batchAction)}
+                title={canChangeMfaSelected ? "复用已有登录会话批量更换 2FA 密钥，成功后同步账号资料" : "请选择 1 至 500 个已保存登录会话且空闲的账号"}>
+                {batchAction === "change-mfa" ? <LoaderCircle size={16} className="spin" /> : <ShieldCheck size={16} />}批量修改 2FA（{selectedJobIds.size}）
+              </button>}
               <button type="button" className="secondary-button bulk-button" onClick={() => openAuthorizationRebind([...selectedJobIds])} disabled={!canRebindSelected || Boolean(batchAction)}>
                 <MailCheck size={16} />邮箱换绑（{selectedJobIds.size}）
               </button>

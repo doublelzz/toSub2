@@ -104,7 +104,19 @@ function parseImport(text) {
     const separator = raw.indexOf("----");
     const email = normalizeEmail(raw.slice(0, separator));
     if (separator < 0 || !email) throw requestError(400, `第 ${index + 1} 行邮箱或分隔格式错误`);
-    const rest = raw.slice(separator + 4);
+    let rest = raw.slice(separator + 4);
+    // Account exports may append mailbox information after the current 2FA key.
+    // Parse from the right so passwords containing the separator still work.
+    const mailboxSeparator = rest.lastIndexOf("----");
+    const secretSeparator = rest.lastIndexOf("----", mailboxSeparator - 1);
+    if (secretSeparator >= 0) {
+      const mailbox = rest.slice(mailboxSeparator + 4).trim();
+      const secret = rest.slice(secretSeparator + 4, mailboxSeparator).trim();
+      const isSecret = (value) => /^[A-Z2-7]{16,128}={0,6}$/.test(value.toUpperCase().replace(/\s/g, ""));
+      if (normalizeEmail(mailbox) || /^https?:\/\//i.test(mailbox) || (isSecret(secret) && !isSecret(mailbox)) || (!secret && !mailbox)) {
+        rest = rest.slice(0, mailboxSeparator);
+      }
+    }
     const lastSeparator = rest.lastIndexOf("----");
     const password = lastSeparator < 0 ? rest : rest.slice(0, lastSeparator);
     const inputSecret = lastSeparator < 0 ? "" : rest.slice(lastSeparator + 4).trim();
@@ -676,57 +688,79 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
   }
 
   async function startFromAuthorization(emailValue) {
+    return startBatchFromAuthorization([emailValue]);
+  }
+
+  async function startBatchFromAuthorization(emailValues, options = {}) {
     ensureAvailable();
-    const email = normalizeEmail(emailValue);
-    if (!email) throw requestError(400, "账号邮箱不正确");
-    const release = reserve([email]);
-    let target;
+    if (!Array.isArray(emailValues) || !emailValues.length || emailValues.length > 500) throw requestError(400, "请选择 1 至 500 个账号");
+    const emails = [...new Set(emailValues.map(normalizeEmail))];
+    if (emails.some((email) => !email)) throw requestError(400, "账号邮箱不正确");
+    const requestedConcurrency = options.concurrency === undefined ? concurrency : Number(options.concurrency);
+    if (!Number.isInteger(requestedConcurrency) || requestedConcurrency < 1 || requestedConcurrency > 30) throw requestError(400, "并发数必须为 1 至 30 的整数");
+    const release = reserve(emails);
+    const prepared = [];
     try {
       await serialize(async () => {
         if ([...accounts.values()].some(processing) || activeTasks.size) throw requestError(409, "请等待当前 MFA 批次结束后重试");
-        const authorization = await resolveAuthorization(email);
-        if (!authorization?.sessionPath) throw operationError("MFA_SESSION_MISSING");
-        let session;
-        try { session = await readMfaSession(authorization.sessionPath, email); }
-        catch (error) { throw operationError(error.mfaCode || "MFA_SESSION_INVALID"); }
-        const existing = [...accounts.values()].find((account) => account.email === email);
-        if (!existing && accounts.size >= MAX_ACCOUNTS) throw requestError(400, `工作区最多保存 ${MAX_ACCOUNTS} 个账号`);
-        target = existing || { id: crypto.randomUUID(), email, createdAt: new Date().toISOString(), changedAt: "" };
-        const credentials = credentialsOnly(authorization.credentials);
-        if (credentials.totpSecret) credentials.totpSecret = normalizeSecret(credentials.totpSecret);
-        const previous = existing ? { ...existing } : null;
-        const previousCredentials = credentialsOnly(await credentialStore.load(email));
-        const checkpoint = existing ? await readCheckpoint(existing) : null;
-        let previousSession;
-        try { previousSession = await fs.readFile(sessionPath(target)); } catch (error) { if (error.code !== "ENOENT") throw operationError("storage"); }
+        // Validate the entire selection before writing or starting any account.
+        for (const email of emails) {
+          const authorization = await resolveAuthorization(email);
+          if (!authorization?.sessionPath) throw operationError("MFA_SESSION_MISSING");
+          let session;
+          try { session = await readMfaSession(authorization.sessionPath, email); }
+          catch (error) { throw operationError(error.mfaCode || "MFA_SESSION_INVALID"); }
+          const existing = [...accounts.values()].find((account) => account.email === email);
+          const target = existing || { id: crypto.randomUUID(), email, createdAt: new Date().toISOString(), changedAt: "" };
+          const credentials = credentialsOnly(authorization.credentials);
+          if (credentials.totpSecret) credentials.totpSecret = normalizeSecret(credentials.totpSecret);
+          const previousCredentials = credentialsOnly(await credentialStore.load(email));
+          const checkpoint = existing ? await readCheckpoint(existing) : null;
+          let previousSession;
+          try { previousSession = await fs.readFile(sessionPath(target)); } catch (error) { if (error.code !== "ENOENT") throw operationError("storage"); }
+          prepared.push({ target, previous: existing ? { ...existing } : null, credentials, previousCredentials, checkpoint, session, previousSession });
+        }
+        if (accounts.size + prepared.filter((item) => !item.previous).length > MAX_ACCOUNTS) throw requestError(400, `工作区最多保存 ${MAX_ACCOUNTS} 个账号`);
+        const previousConcurrency = concurrency;
+        const written = [];
         try {
-          if (checkpoint) credentials.proxyUrl = previousCredentials.proxyUrl;
-          else if (proxyPool) credentials.proxyUrl = proxyPool.resolve({ mode: "workspace" });
-          await credentialStore.save(email, credentials);
-          await writeMfaSession(sessionPath(target), session, email);
-          target.sessionOnly = true;
-          target.hasPassword = Boolean(credentials.password);
-          target.hasTotpKey = Boolean(credentials.totpSecret);
-          mark(target, "queued", "queued");
-          markLogout(target, "idle");
-          target.logoutAt = "";
-          target.startedAt = target.updatedAt;
-          accounts.set(target.id, target);
+          for (const item of prepared) {
+            const { target, credentials, previousCredentials, checkpoint, session } = item;
+            written.push(item);
+            if (checkpoint) credentials.proxyUrl = previousCredentials.proxyUrl;
+            else if (proxyPool) credentials.proxyUrl = proxyPool.resolve({ mode: "workspace" });
+            await credentialStore.save(target.email, credentials);
+            await writeMfaSession(sessionPath(target), session, target.email);
+            target.sessionOnly = true;
+            target.hasPassword = Boolean(credentials.password);
+            target.hasTotpKey = Boolean(credentials.totpSecret);
+            mark(target, "queued", "queued");
+            markLogout(target, "idle");
+            target.logoutAt = "";
+            target.startedAt = target.updatedAt;
+            accounts.set(target.id, target);
+          }
+          concurrency = requestedConcurrency;
           await persist();
         } catch (error) {
-          if (previous) Object.assign(target, previous);
-          else accounts.delete(target.id);
-          await credentialStore.save(email, previousCredentials).catch(() => {});
-          if (previousSession) await fs.writeFile(sessionPath(target), previousSession, { mode: 0o600 }).catch(() => {});
-          else await fs.rm(sessionPath(target), { force: true }).catch(() => {});
+          concurrency = previousConcurrency;
+          for (const { target, previous, previousCredentials, previousSession } of written) {
+            if (previous) accounts.set(target.id, previous);
+            else accounts.delete(target.id);
+            await credentialStore.save(target.email, previousCredentials).catch(() => {});
+            if (previousSession) await fs.writeFile(sessionPath(target), previousSession, { mode: 0o600 }).catch(() => {});
+            else await fs.rm(sessionPath(target), { force: true }).catch(() => {});
+          }
           throw operationError(error.mfaCode || "storage");
         }
-        activeCredentials.set(target.id, credentials);
-        await appendLog(target, "[queued] 从账号授权页发起 MFA 修改，复用已有授权；失效时停止并提示，不自动登录");
+        for (const { target, credentials } of prepared) {
+          activeCredentials.set(target.id, credentials);
+          await appendLog(target, "[queued] 从账号授权页发起 MFA 修改，复用已有授权；失效时停止并提示，不自动登录");
+        }
       });
     } finally { release(); }
     pump();
-    return { ...list(), accountId: target.id, started: 1, count: 1 };
+    return { ...list(), accountId: prepared[0].target.id, accountIds: prepared.map((item) => item.target.id), started: prepared.length, count: prepared.length };
   }
 
   async function logoutFromAuthorization(emailValues, options = {}) {
@@ -967,5 +1001,5 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
     initializationError = "MFA 工作区资料无法读取或保存，请检查本地数据文件";
   }
 
-  return { list, logs, preview: (text) => { const rows = parseImport(text); return { accounts: rows.map(({ email }) => ({ email })), count: rows.length }; }, importAccounts, start, startFromAuthorization, logoutFromAuthorization, syncToAuthorization, logoutAll: (options) => start(options, "logout_all"), cancel, exportAccounts, history, isBusy, hasPendingWork: () => reservations.size > 0 || activeTasks.size > 0 || [...accounts.values()].some(processing), shutdown };
+  return { list, logs, preview: (text) => { const rows = parseImport(text); return { accounts: rows.map(({ email }) => ({ email })), count: rows.length }; }, importAccounts, start, startFromAuthorization, startBatchFromAuthorization, logoutFromAuthorization, syncToAuthorization, logoutAll: (options) => start(options, "logout_all"), cancel, exportAccounts, history, isBusy, hasPendingWork: () => reservations.size > 0 || activeTasks.size > 0 || [...accounts.values()].some(processing), shutdown };
 }

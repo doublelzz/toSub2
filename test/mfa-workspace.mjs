@@ -127,6 +127,76 @@ try {
   assert.match(reusedAfterRestart.instance.list().accounts[0].logoutError, /授权已过期/);
   assert.equal((await logRows(reusedAfterRestart.directory)).filter((row) => row.event === "logout-start").length, 1);
 
+  const formats = await workspace("four-field-import");
+  const formatRows = [
+    `Format@EXAMPLE.COM----password----${oldSecret}----mailbox@example.com`,
+    `mail-api@example.com----password----${oldSecret.toLowerCase()}----https://mail.example.com/inbox`,
+    `separator@example.com----pass----word----${oldSecret}----mailbox@example.com`,
+    `legacy-separator@example.com----pass----word----${oldSecret}`,
+    "legacy-no-key@example.com----pass----word----",
+    "no-key@example.com----password--------mailbox@example.com",
+    `empty-mail@example.com----password----${oldSecret}----`,
+  ];
+  assert.equal(formats.instance.preview(formatRows.join("\r\n")).count, 7);
+  await formats.instance.importAccounts(formatRows.join("\r\n"));
+  assert.deepEqual(await formats.store.load("format@example.com"), { password: "password", totpSecret: oldSecret, proxyUrl: "" });
+  assert.equal((await formats.store.load("mail-api@example.com")).totpSecret, oldSecret);
+  for (const address of ["separator@example.com", "legacy-separator@example.com"]) {
+    assert.equal((await formats.store.load(address)).password, "pass----word");
+    assert.equal((await formats.store.load(address)).totpSecret, oldSecret);
+  }
+  assert.equal((await formats.store.load("no-key@example.com")).totpSecret, "");
+  assert.deepEqual(await formats.store.load("legacy-no-key@example.com"), { password: "pass----word", totpSecret: "", proxyUrl: "" });
+  assert.equal((await formats.store.load("empty-mail@example.com")).totpSecret, oldSecret);
+  assert.throws(() => formats.instance.preview("invalid-key@example.com----password----bad-key----mailbox@example.com"), /2FA/);
+  assert.throws(() => formats.instance.preview(`empty-password@example.com--------${oldSecret}----mailbox@example.com`), /密码/);
+  assert.equal((await logRows(formats.directory)).length, 0, "four-field imports only save credentials");
+
+  const batchEmails = ["batch-one@example.com", "batch-two@example.com"];
+  const batchSessions = new Map();
+  for (const address of batchEmails) {
+    const target = path.join(root, `${address}.json`);
+    await fs.writeFile(target, JSON.stringify({ ...session, email: address }));
+    batchSessions.set(address, target);
+  }
+  const batchSync = [];
+  const batchAuthorization = await workspace("batch-authorization", {
+    resolveAuthorization: async (address) => ({ sessionPath: batchSessions.get(address), credentials: { password: "batch-password", totpSecret: oldSecret } }),
+    onSuccess: async (address, credentials) => batchSync.push({ address, credentials }),
+  });
+  await batchAuthorization.instance.importAccounts(batchEmails.map((address) => `${address}----original-password----${oldSecret}`).join("\n"));
+  const beforeBatch = batchAuthorization.instance.list();
+  const beforeBatchCredentials = structuredClone(batchAuthorization.store.values);
+  await fs.writeFile(batchSessions.get(batchEmails[1]), JSON.stringify({ ...session, email: batchEmails[1], expiresAt: "2000-01-01T00:00:00Z" }));
+  await assert.rejects(batchAuthorization.instance.startBatchFromAuthorization(batchEmails), { mfaCode: "MFA_SESSION_EXPIRED" });
+  assert.deepEqual(batchAuthorization.instance.list(), beforeBatch, "preflight must preserve every account");
+  assert.deepEqual(batchAuthorization.store.values, beforeBatchCredentials, "preflight must not replace any credentials");
+  assert.equal((await logRows(batchAuthorization.directory)).length, 0, "expired batch must not start any account");
+  await fs.writeFile(batchSessions.get(batchEmails[1]), JSON.stringify({ ...session, email: batchEmails[1] }));
+  let failedBatchWrite = false;
+  batchAuthorization.store.beforeSave = async (address, credentials) => {
+    if (address === batchEmails[1] && credentials.password === "batch-password" && !failedBatchWrite) {
+      failedBatchWrite = true;
+      throw new Error("fixture storage failure");
+    }
+  };
+  await assert.rejects(batchAuthorization.instance.startBatchFromAuthorization(batchEmails, { concurrency: 2 }), { mfaCode: "storage" });
+  assert.deepEqual(batchAuthorization.instance.list(), beforeBatch, "a failed batch save restores account states and concurrency");
+  assert.deepEqual(batchAuthorization.store.values, beforeBatchCredentials, "a failed batch save restores credentials for earlier accounts");
+  for (const account of beforeBatch.accounts) await assert.rejects(fs.access(path.join(batchAuthorization.directory, "mfa", `${account.id}.session.json`)), { code: "ENOENT" });
+  batchAuthorization.store.beforeSave = null;
+  const startedBatch = await batchAuthorization.instance.startBatchFromAuthorization([...batchEmails, batchEmails[0]], { concurrency: 2 });
+  assert.equal(startedBatch.started, 2);
+  assert.equal(startedBatch.accountIds.length, 2);
+  assert.equal(startedBatch.accountId, startedBatch.accountIds[0]);
+  await assert.rejects(batchAuthorization.instance.startBatchFromAuthorization(batchEmails), { status: 409 });
+  await settled(batchAuthorization.instance);
+  assert.ok(batchAuthorization.instance.list().accounts.every((account) => account.status === "success" && account.sessionOnly));
+  assert.equal(batchSync.length, 2);
+  assert.ok(batchSync.every((row) => row.credentials.totpSecret === newSecret));
+  await assert.rejects(batchAuthorization.instance.startBatchFromAuthorization([]), { status: 400 });
+  await assert.rejects(batchAuthorization.instance.startBatchFromAuthorization(batchEmails, { concurrency: 31 }), { status: 400 });
+
   const dated = await workspace("creation-dates");
   await dated.instance.importAccounts("dated@example.com----synthetic-password");
   const createdAt = dated.instance.list().accounts[0].createdAt;

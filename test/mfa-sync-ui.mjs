@@ -71,12 +71,16 @@ try {
   assert.equal(opened, 1);
   await act(() => button("导入账号").click());
   const textarea = container.querySelector("textarea");
+  assert.match(container.querySelector(".mfa-import-dialog").textContent, /账号----密码----2fa----邮箱/);
+  const fourFieldInput = "newest@example.com----fixture-password----JBSWY3DPEHPK3PXP----mailbox@example.com";
   await act(() => {
-    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(textarea, "newest@example.com----fixture-password");
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(textarea, fourFieldInput);
     textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
   await act(() => container.querySelector('form[role="dialog"]').dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
   await act(() => button("确认导入").click());
+  assert.equal(calls.find(call => call.url.endsWith("/preview")).body.text, fourFieldInput);
+  assert.equal(calls.find(call => call.url.endsWith("/import")).body.text, fourFieldInput);
   assert.equal(container.querySelector(".mfa-email").textContent, "newest@example.com", "import resets pagination so new accounts are visible first");
   assert.equal(container.querySelectorAll('input[aria-label^="选择 MFA 账号"]:checked').length, 0);
   assert.ok(calls.slice(beforeSyncCalls).every((call) => !/start|logout|jobs\/batch/.test(call.url)), "sync and import UI must not start MFA/login/phone workflows");

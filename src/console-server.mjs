@@ -503,6 +503,16 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
+  if (req.method === "POST" && requestUrl.pathname === "/api/jobs/change-mfa-batch") {
+    if (shuttingDown) throw httpError(503, "服务正在关闭，请稍后重试");
+    const body = await readJson(req);
+    const selected = resolveSelectedJobs(body.ids);
+    if (selected.some((job) => !canChangeMfa(job))) throw httpError(409, "部分账号正在执行其他操作或未保存登录会话，请重新选择");
+    const result = await mfaWorkspace.startBatchFromAuthorization(selected.map((job) => job.email), { concurrency: body.concurrency });
+    sendJson(res, 200, result);
+    return;
+  }
+
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/logout-devices-batch") {
     if (shuttingDown) throw httpError(503, "服务正在关闭，请稍后重试");
     const body = await readJson(req);
