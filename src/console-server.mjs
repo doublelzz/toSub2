@@ -196,6 +196,7 @@ const mfaCredentialStore = createCredentialStore({
 const mfaCredentialPrefix = `mfa:${crypto.createHash("sha256").update(OUTPUT_ROOT).digest("hex")}:`;
 mfaWorkspace = await createMfaWorkspace({
   proxyPool,
+  mailRequest: () => mailRequestConfig,
   root: OUTPUT_ROOT,
   deferCredentialRecovery: true,
   protocolScript: PROTOCOL_SCRIPT,
@@ -214,6 +215,7 @@ mfaWorkspace = await createMfaWorkspace({
     const stored = await loadStoredLoginCredentials(email);
     return { sessionPath: path.join(path.dirname(job.outputPath), ACCOUNT_SESSION_FILENAME), credentials: {
       password: job.password || stored.password || "", totpSecret: job.totpSecret || stored.totpSecret || "", proxyUrl: job.proxyUrl || stored.proxyUrl || "",
+      ...(job.mailApiUrl ? { mailApiUrl: job.mailApiUrl } : {}), ...(job.mailRequestBody ? { mailRequestBody: job.mailRequestBody } : {}),
     } };
   },
   onLogout: async (email) => {
@@ -1169,7 +1171,7 @@ async function importReboundAccounts(body) {
   return { imported: results.length, created: results.filter((row) => row.created).length, results };
 }
 
-async function syncMfaCredentials(email, credentials) {
+async function syncMfaCredentials(email, credentials, session = null) {
   await withEmailJobLock(email, async () => {
     const matching = [...jobs.values()].filter((job) => job.email.toLowerCase() === email.toLowerCase());
     if (!matching.length) return;
@@ -1177,6 +1179,10 @@ async function syncMfaCredentials(email, credentials) {
     const next = { ...stored, password: credentials.password || stored.password || "", totpSecret: credentials.totpSecret };
     if (!(await saveStoredLoginCredentials(email, next))) throw httpError(500, "MFA 已修改，账号凭据同步未完成，请重试保存");
     for (const job of matching) {
+      if (session) {
+        await writeMfaSession(path.join(path.dirname(job.outputPath), ACCOUNT_SESSION_FILENAME), session, email);
+        job.accountSessionAvailable = true;
+      }
       job.password = next.password;
       job.totpSecret = next.totpSecret;
       job.hasPasswordCredential = Boolean(next.password);
@@ -4825,7 +4831,7 @@ function publicJob(job) {
     canForceRelogin: canForceRelogin(job),
     canSetupTotp: canSetupTotp(job),
     canChangeMfa: canChangeMfa(job),
-    canRebindEmail: canChangeMfa(job),
+    canRebindEmail: canRebindEmail(job),
     canLogoutDevices: canLogoutDevices(job),
     mfaBusy: mfaWorkspace?.isBusy(job.email) || false,
     canAddPassword: canAddPassword(job),
@@ -4857,7 +4863,7 @@ function publicSelectionJob(job) {
     canForceRelogin: canForceRelogin(job),
     canSetupTotp: canSetupTotp(job),
     canChangeMfa: canChangeMfa(job),
-    canRebindEmail: canChangeMfa(job),
+    canRebindEmail: canRebindEmail(job),
     canLogoutDevices: canLogoutDevices(job),
     canAddPassword: canAddPassword(job),
   };
@@ -4873,7 +4879,11 @@ function canForceRelogin(job) {
 
 function canChangeMfa(job) {
   return !isActive(job.status) && !job.child && !mfaWorkspace?.isBusy(job.email) && !rebindWorkspace?.isBusy(job.email) && !offerWorkspace?.isBusy(job.email) && !teamWorkspace?.isBusy(job.email)
-    && Boolean(job.resultSaved || job.accountSessionAvailable);
+    && Boolean(job.resultSaved || job.accountSessionAvailable || job.password || job.hasPasswordCredential || job.mailApiUrl || job.mailRequestBody);
+}
+
+function canRebindEmail(job) {
+  return canChangeMfa(job) && Boolean(job.resultSaved || job.accountSessionAvailable);
 }
 
 function canLogoutDevices(job) {

@@ -10,6 +10,7 @@ import { ACCOUNT_SESSION_FILENAME, checkAccountInsights, sessionIdentity } from 
 import { normalizeOAuthCredentials, withSub2ApiExpiry, validateSub2ApiData } from "./sub2api-export.mjs";
 import { isCodexEmailVerificationRequired } from "./sub2api-authorization.mjs";
 import { readMfaSession, writeMfaSession } from "./mfa-session.mjs";
+import { createMfaMailboxReader } from "./mfa-login.mjs";
 import { emailRebindStep } from "./email-rebind-protocol.mjs";
 import { describeRebindError, formatRebindDiagnostic, traceRebindTransport } from "./email-rebind-logs.mjs";
 import { checkOffer, offerError, offerIdentity, offerProtocolFailure } from "./offer-checker.mjs";
@@ -406,6 +407,8 @@ async function run() {
         resultPath: path.resolve(args.totpResult || DEFAULT_TOTP_ROTATION_RESULT),
         sessionPath: args.mfaSession ? path.resolve(args.mfaSession) : null,
         sessionOutputPath: args.mfaSessionOutput ? path.resolve(args.mfaSessionOutput) : null,
+        autoRelogin: Boolean(args.mfaAutoRelogin),
+        mailbox: process.env.TOSUB2_MFA_MAILBOX ? JSON.parse(process.env.TOSUB2_MFA_MAILBOX) : null,
         verbose: Boolean(args.verbose),
         password: process.env.CHATGPT_LOGIN_PASSWORD || "",
         totpSecret: process.env.CHATGPT_TOTP_SECRET || "",
@@ -1033,7 +1036,7 @@ function isNewPasswordPage(value) {
   }
 }
 
-async function rotateChatgptTotp({ email, chatgptBase, authBase, transport, resultPath, password, totpSecret, sessionPath, sessionOutputPath, verbose = false }) {
+async function rotateChatgptTotp({ email, chatgptBase, authBase, transport, resultPath, password, totpSecret, sessionPath, sessionOutputPath, autoRelogin = false, mailbox = null, verbose = false }) {
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new Error("MFA_EMAIL_REQUIRED: A valid account email is required");
   }
@@ -1066,6 +1069,7 @@ async function rotateChatgptTotp({ email, chatgptBase, authBase, transport, resu
   let client = new ProtocolClient({ transport, verbose, hideUrlQuery: true, jar: CookieJar.fromJSON(state.cookies) });
   let accessToken = "";
   let sessionData = null;
+  let loginAttempted = false;
   let loggedStage = "";
   const save = async (stage, fields = {}) => {
     state = { ...state, ...fields, stage, cookies: client.jar.toJSON(), updated_at: new Date().toISOString() };
@@ -1107,7 +1111,10 @@ async function rotateChatgptTotp({ email, chatgptBase, authBase, transport, resu
       throw new Error("MFA_NETWORK_ERROR: The request did not complete; retry to reconcile the saved operation");
     }
     if (result.res.status !== 200) {
-      if (result.res.status === 401) throw new Error("MFA_SESSION_EXPIRED: The saved account authorization expired; sign in explicitly before retrying");
+      if (result.res.status === 401) {
+        const code = payload === null ? "MFA_SESSION_EXPIRED" : "MFA_AUTHENTICATION_REQUIRED";
+        throw new Error(`${code}: MFA ${payload === null ? "session" : "write authorization"} rejected with HTTP 401 at ${target}`);
+      }
       if (endpoint === "mfa/user/activate_enrollment"
           && /invalid_session|session_expired|enrollment_expired/i.test(result.text)) {
         throw new Error("MFA_ENROLLMENT_EXPIRED: The inactive enrollment expired; retry to request a new key");
@@ -1137,33 +1144,22 @@ async function rotateChatgptTotp({ email, chatgptBase, authBase, transport, resu
     await save("confirmed", { activation_succeeded: true, activated_at: new Date().toISOString(), error_code: "" });
     console.log("[ok] MFA rotation confirmed; the new key is saved in the private result file.");
   };
-  try {
-    await save(state.stage);
-    if (sessionPath) {
-      sessionData = await readMfaSession(sessionPath, email);
-      if (sessionData.chatgptBase && sessionData.chatgptBase !== chatgptBase) throw new Error("MFA_SESSION_INVALID: The saved authorization belongs to a different service");
-      accessToken = sessionData.accessToken;
-      if (sessionData.deviceId) state.device_id = sessionData.deviceId;
-      console.log("[mfa-rotation] Reusing saved account authorization; automatic login is disabled.");
-    } else if (state.cookies?.length) {
-      try { await readSession(); }
-      catch (error) {
-        if (!String(error.message).startsWith("MFA_SESSION_INVALID:")) throw error;
-        client = new ProtocolClient({ transport, verbose, hideUrlQuery: true });
-      }
-    }
-    if (!accessToken) {
-      if (sessionPath) throw new Error("MFA_SESSION_EXPIRED: Saved authorization is unavailable; automatic login is disabled");
-      if (!password) throw new Error("MFA_PASSWORD_REQUIRED: A login password is required");
-      console.log("[mfa-rotation] Sign in and verify the existing account.");
-      const web = await loginChatgptWeb(client, {
-        chatgptBase, authBase, email, password,
-        totpSecret: state.old_factor_disabled && state.secret ? state.secret : totpSecret,
-        nonInteractive: true, existingOnly: true,
-      });
-      await readSession();
-      await save(state.stage === "pending" ? "authenticated" : state.stage, { device_id: web.deviceId });
-    }
+  const signIn = async () => {
+    loginAttempted = true;
+    if (!password && !mailbox?.url) throw new Error("MFA_PASSWORD_REQUIRED: No saved password or mailbox is available for automatic login");
+    client = new ProtocolClient({ transport, verbose, hideUrlQuery: true });
+    const emailOtp = await createMfaMailboxReader(mailbox || {});
+    console.log("[mfa-rotation] Sign in and verify the existing account.");
+    const web = await loginChatgptWeb(client, {
+      chatgptBase, authBase, email, password,
+      totpSecret: state.old_factor_disabled && state.secret ? state.secret : totpSecret,
+      nonInteractive: true, existingOnly: true, emailOtp,
+    });
+    await readSession();
+    await save(state.stage === "pending" ? "authenticated" : state.stage, { device_id: web.deviceId, error_code: "" });
+    if (sessionOutputPath) await writeMfaSession(sessionOutputPath, { ...sessionData, deviceId: web.deviceId, chatgptBase }, email);
+  };
+  const performRotation = async () => {
     if (!state.device_id) await save(state.stage, { device_id: crypto.randomUUID() });
     let info = await readInfo();
     if (sessionOutputPath) await writeMfaSession(sessionOutputPath, { ...sessionData, deviceId: state.device_id, chatgptBase }, email);
@@ -1235,6 +1231,34 @@ async function rotateChatgptTotp({ email, chatgptBase, authBase, transport, resu
       await save("enrolled", { enrollment_expired: true });
     }
     throw activationError || new Error("MFA_CONFIRMATION_PENDING: The new factor has not been confirmed; retry to reconcile it");
+  };
+  try {
+    await save(state.stage);
+    if (sessionPath) {
+      try {
+        sessionData = await readMfaSession(sessionPath, email);
+        if (sessionData.chatgptBase && sessionData.chatgptBase !== chatgptBase) throw new Error("MFA_SESSION_INVALID: The saved authorization belongs to a different service");
+        accessToken = sessionData.accessToken;
+        if (sessionData.deviceId) state.device_id = sessionData.deviceId;
+        console.log(`[mfa-rotation] Reusing saved account authorization; automatic login is ${autoRelogin ? "available if required" : "disabled"}.`);
+      } catch (error) {
+        if (!autoRelogin || !["MFA_SESSION_EXPIRED", "MFA_SESSION_MISSING"].includes(error.mfaCode)) throw error;
+      }
+    } else if (state.cookies?.length) {
+      try { await readSession(); }
+      catch (error) { if (!String(error.message).startsWith("MFA_SESSION_INVALID:")) throw error; }
+    }
+    if (!accessToken) {
+      if (sessionPath && !autoRelogin) throw new Error("MFA_SESSION_EXPIRED: Saved authorization is unavailable; automatic login is disabled");
+      await signIn();
+    }
+    try { await performRotation(); }
+    catch (error) {
+      if (!autoRelogin || loginAttempted || !/^MFA_(?:SESSION_EXPIRED|AUTHENTICATION_REQUIRED):/.test(String(error.message))) throw error;
+      console.log("[mfa-rotation] Account authorization was rejected; signing in once and reconciling the saved MFA operation.");
+      await signIn();
+      await performRotation();
+    }
   } catch (error) {
     const { message, ...diagnostics } = mfaOperationError(error);
     await save(state.stage, diagnostics).catch(() => {});
@@ -1258,6 +1282,8 @@ function mfaOperationError(error, fallback = "MFA_ROTATION_FAILED") {
     try { endpoint = new URL(targetUrl).pathname; } catch {}
   } else if (loginPage) {
     endpoint = /received (\/[a-zA-Z0-9/_-]+)/.exec(detail)?.[1] || "";
+  } else {
+    endpoint = /\bat (\/backend-api\/[a-zA-Z0-9/_-]+)/.exec(detail)?.[1] || "";
   }
   return { message, error_code: message.split(":", 1)[0], error_http_status: httpStatus, error_endpoint: endpoint };
 }
@@ -1477,7 +1503,7 @@ async function askSetupTotpOtp(rl) {
   }
 }
 
-async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, password, totpSecret, existingOnly = false, nonInteractive = false }) {
+async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, password, totpSecret, existingOnly = false, nonInteractive = false, emailOtp = null }) {
   await client.follow(`${chatgptBase}/`, { referer: `${chatgptBase}/` });
   await client.getJson("GET", `${chatgptBase}/api/auth/providers`, {
     referer: `${chatgptBase}/`,
@@ -1558,13 +1584,13 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
   if (loginMethod === "email_otp"
       || authenticated?.page?.type === "email_otp_verification"
       || isEmailVerificationPage(getContinueUrl(authenticated))) {
-    if (nonInteractive) throw new Error("MFA_EMAIL_VERIFICATION_REQUIRED: Complete the account email verification before retrying");
+    if (nonInteractive && !emailOtp) throw new Error("MFA_EMAIL_VERIFICATION_REQUIRED: No saved mailbox is available for email verification");
     loginReferer = new URL(getContinueUrl(authenticated) || "/email-verification", authBase).toString();
     console.log(`[email-otp-requested-at] ${authRequestStartedAt}`);
     console.log("[3/5] Email OTP page reached. Enter code, or type r to resend.");
     authenticated = await verifyEmailOtp(client, {
       authBase,
-      rl,
+      rl: emailOtp ? { question: () => emailOtp(Date.parse(authRequestStartedAt)) } : rl,
       deviceId,
       referer: loginReferer,
     });
@@ -2763,6 +2789,7 @@ function parseArgs(argv) {
     else if (item === "--web-only") args.webOnly = true;
     else if (item === "--setup-totp") args.setupTotp = true;
     else if (item === "--rotate-totp") args.rotateTotp = true;
+    else if (item === "--mfa-auto-relogin") args.mfaAutoRelogin = true;
     else if (item === "--logout-all") args.logoutAll = true;
     else if (item === "--offer-check") args.offerCheck = true;
     else if (item === "--team-login") args.teamLogin = true;
@@ -2930,6 +2957,7 @@ Options:
   --web-only                      Only complete ChatGPT web login, skip Codex OAuth.
   --setup-totp                    Sign in and set up TOTP 2FA; skip Codex OAuth.
   --rotate-totp                   Replace existing TOTP or set it up, with resumable private state.
+  --mfa-auto-relogin             For MFA rotation, sign in once with saved credentials if authorization is rejected.
   --logout-all                    Log out all devices using --mfa-session; never signs in.
   --mfa-session <file>           Reuse a saved account session; fail if missing or expired.
   --mfa-session-output <file>    Save the verified MFA session for subsequent logout.

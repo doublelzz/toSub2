@@ -282,7 +282,7 @@ export default function MfaWorkspace({ token, defaultProxyUrl, focusAccountId, o
   return (
     <section className="workspace mfa-workspace" aria-labelledby="mfa-title">
       <div className="section-heading">
-        <div><h2 id="mfa-title">MFA 修改</h2><p>批量更换 MFA 密钥，成功后导出账号和新密钥。</p></div>
+        <div><h2 id="mfa-title">MFA 修改</h2><p>批量更换 MFA 密钥；会话失效或写入授权被拒绝时，使用保存资料自动重新登录一次。</p></div>
         <div className="mfa-heading-actions">
           <button type="button" className="secondary-button" onClick={() => setHistoryOpen((current) => !current)}><History size={17} />{historyOpen ? "收起历史" : "操作历史"}</button>
           <button type="button" className="primary-button" disabled={!token || Boolean(action)} onClick={() => { setImportOpen(true); setError(""); }}><ListPlus size={17} />导入账号</button>
@@ -387,7 +387,7 @@ export default function MfaWorkspace({ token, defaultProxyUrl, focusAccountId, o
       {importOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !action) setImportOpen(false); }}><form className="batch-dialog mfa-import-dialog" onSubmit={previewImport} role="dialog" aria-modal="true" aria-labelledby="mfa-import-title">
         <div className="dialog-header"><div><h2 id="mfa-import-title">导入 MFA 账号</h2><span>每行一个账号，预览确认后导入</span></div><button type="button" className="icon-button" title="关闭导入" disabled={Boolean(action)} onClick={() => setImportOpen(false)}><X size={18} /></button></div>
         <label className="batch-label" htmlFor="mfa-import-text">账号----密码----当前 2FA 密钥；兼容末尾附带邮箱信息，未启用 MFA 可省略密钥</label>
-        <p id="mfa-import-format" className="prompt-line">支持账号----密码----2fa----邮箱，账号填写登录邮箱；第四段邮箱信息不参与 MFA 修改。</p>
+        <p id="mfa-import-format" className="prompt-line">支持账号----密码----2fa----邮箱，账号填写登录邮箱；第四段为邮箱接口链接时，可用于重新登录时自动收码。</p>
         <textarea id="mfa-import-text" aria-describedby="mfa-import-format" value={text} onChange={(event) => { setText(event.target.value); setPreview(null); }} placeholder="name@example.com----账号密码----当前2FA密钥----邮箱\nname@example.com----账号密码----当前2FA密钥\nnew@example.com----账号密码" spellCheck="false" autoComplete="off" disabled={Boolean(action)} autoFocus />
         {preview && <div className="mfa-import-preview" role="status"><strong>识别到 {preview.count} 个账号</strong><ul>{(preview.accounts || []).slice(0, 8).map((account, index) => <li key={`${account.email}-${index}`}>{account.email}</li>)}</ul>{preview.count > 8 && <span>另有 {preview.count - 8} 个账号</span>}</div>}
         {error && <div className="dialog-error" role="alert"><CircleAlert size={15} />{error}</div>}

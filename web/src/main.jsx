@@ -460,7 +460,7 @@ function App({ auth }) {
 
   async function changeSelectedMfa() {
     if (!canChangeMfaSelected || batchAction) return;
-    if (!window.confirm(`为所选 ${selectedJobs.length} 个账号批量修改 2FA？将复用已有登录会话，成功后同步新密钥到账号资料。`)) return;
+    if (!window.confirm(`为所选 ${selectedJobs.length} 个账号批量修改 2FA？优先复用最新会话，授权被拒绝时使用保存资料自动重新登录一次，成功后同步新密钥。`)) return;
     setBatchAction("change-mfa");
     try {
       const result = await apiFetch(token, "/api/jobs/change-mfa-batch", { method: "POST", body: JSON.stringify({ ids: [...selectedJobIds] }) });
@@ -1356,7 +1356,7 @@ function App({ auth }) {
             <div className="bulk-actions">
               {features.mfaChange && <button type="button" className="secondary-button bulk-button" onClick={changeSelectedMfa}
                 disabled={!canChangeMfaSelected || Boolean(batchAction)}
-                title={canChangeMfaSelected ? "复用已有登录会话批量更换 2FA 密钥，成功后同步账号资料" : "请选择 1 至 500 个已保存登录会话且空闲的账号"}>
+                title={canChangeMfaSelected ? "优先复用最新会话，需要时使用保存资料自动重新登录一次" : "请选择 1 至 500 个已有登录会话或保存登录资料的空闲账号"}>
                 {batchAction === "change-mfa" ? <LoaderCircle size={16} className="spin" /> : <ShieldCheck size={16} />}批量修改 2FA（{selectedJobIds.size}）
               </button>}
               <button type="button" className="secondary-button bulk-button" onClick={() => openAuthorizationRebind([...selectedJobIds])} disabled={!canRebindSelected || Boolean(batchAction)}>
@@ -2561,7 +2561,7 @@ function JobRow({ prepareSmsProvider, job, token, expanded, onToggleLogs, onErro
             </button>
           )}
           {detail && mfaChangeAvailable && (job.canChangeMfa || job.mfaBusy) && (
-            <button type="button" className="secondary-button" onClick={changeMfa} disabled={submitting || job.mfaBusy} title="使用已有账号授权修改 MFA；过期时提示，成功后同步账号资料">
+            <button type="button" className="secondary-button" onClick={changeMfa} disabled={submitting || job.mfaBusy} title="优先使用最新会话，授权被拒绝时使用保存资料自动重新登录一次">
               <ShieldCheck size={16} />{job.mfaBusy ? "MFA 处理中" : "修改 MFA"}
             </button>
           )}

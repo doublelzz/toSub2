@@ -73,6 +73,8 @@ export function createCredentialStore(options = {}) {
         password: typeof credentials.password === "string" ? credentials.password : "",
         totpSecret: typeof credentials.totpSecret === "string" ? credentials.totpSecret : "",
         proxyUrl: typeof credentials.proxyUrl === "string" ? credentials.proxyUrl : "",
+        ...(typeof credentials.mailApiUrl === "string" ? { mailApiUrl: credentials.mailApiUrl } : {}),
+        ...(typeof credentials.mailRequestBody === "string" ? { mailRequestBody: credentials.mailRequestBody } : {}),
       });
       if (options.vault) {
         await fs.mkdir(path.dirname(vaultPath(email)), { recursive: true });
@@ -334,6 +336,8 @@ function parseCredentialPayload(value) {
       password: typeof data.password === "string" ? data.password : "",
       totpSecret: typeof data.totpSecret === "string" ? data.totpSecret : "",
       proxyUrl: typeof data.proxyUrl === "string" ? data.proxyUrl : "",
+      ...(typeof data.mailApiUrl === "string" ? { mailApiUrl: data.mailApiUrl } : {}),
+      ...(typeof data.mailRequestBody === "string" ? { mailRequestBody: data.mailRequestBody } : {}),
     };
   } catch {
     // Older macOS writes used the interactive `security -w` prompt, which

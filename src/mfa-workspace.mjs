@@ -4,6 +4,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { readMfaSession, writeMfaSession, invalidateMfaSession } from "./mfa-session.mjs";
 import { protocolEnvironment } from "./cdk-security.mjs";
+import { validateMailApiUrl } from "./mail-otp.mjs";
 
 const BUSY = new Set(["queued", "running"]);
 const STATUSES = new Set(["ready", "queued", "running", "success", "failed", "interrupted"]);
@@ -21,12 +22,15 @@ const ERRORS = {
   MFA_PASSWORD_REQUIRED: "缺少登录密码，请补充账号资料后重试",
   MFA_PASSWORD_REJECTED: "登录密码验证失败，请核对账号密码",
   MFA_EMAIL_VERIFICATION_REQUIRED: "账号需要邮箱验证码，请先完成邮箱验证后重试",
+  MFA_EMAIL_VERIFICATION_TIMEOUT: "自动重新登录未收到新的邮箱验证码，请检查保存的邮箱接口后重试",
+  MFA_EMAIL_VERIFICATION_FAILED: "自动重新登录的邮箱验证码验证失败，请检查保存的邮箱资料",
   MFA_EXISTING_ACCOUNT_REQUIRED: "登录流程未找到现有账号，请核对邮箱",
   MFA_SECRET_REQUIRED: "账号需要当前 2FA 密钥，请补充后重试",
   MFA_CODE_REJECTED: "当前 2FA 验证失败，请核对密钥和系统时间",
   MFA_SESSION_UNAVAILABLE: "无法核对账号会话，请检查网络后重试",
   MFA_SESSION_INVALID: "账号会话失效或身份不匹配，请重新登录后重试",
-  MFA_SESSION_EXPIRED: "已有账号授权已过期，请在账号授权页重新登录后重试，本次未自动登录",
+  MFA_SESSION_EXPIRED: "已有账号授权已过期或被拒绝，请核对保存的登录资料后重试",
+  MFA_AUTHENTICATION_REQUIRED: "MFA 写入授权被拒绝，自动重新登录后仍无法修改，请核对账号验证状态",
   MFA_SESSION_MISSING: "没有可复用的账号授权，请先在账号授权页登录，本次未自动登录",
   MFA_NETWORK_ERROR: "网络请求未完成，请检查网络后重试恢复",
   MFA_HTTP_ERROR: "MFA 服务拒绝请求，请稍后重试检查远端状态",
@@ -51,6 +55,7 @@ const ERRORS = {
   MFA_LOGOUT_FAILED: "登出未完成，请检查登录资料或网络后重试",
 };
 const MAX_ACCOUNTS = 5000;
+const KNOWN_ERRORS = new Set([...Object.values(ERRORS), "已有账号授权已过期，请在账号授权页重新登录后重试，本次未自动登录"]);
 const MAX_HISTORY = 1000;
 const MAX_LOG_CHARS = 80_000;
 const MAX_LOG_LINE_CHARS = 16_000;
@@ -64,7 +69,7 @@ const STAGE_MESSAGES = {
 
 function sanitizeProtocolLog(value, credentials = {}) {
   let text = String(value).replace(/\x1b\[[0-9;]*m/g, "");
-  for (const secret of [credentials.password, credentials.totpSecret, credentials.proxyUrl].filter(Boolean).sort((a, b) => b.length - a.length)) {
+  for (const secret of [credentials.password, credentials.totpSecret, credentials.proxyUrl, credentials.mailApiUrl, credentials.mailRequestBody].filter(Boolean).sort((a, b) => b.length - a.length)) {
     text = text.split(secret).join("<redacted>");
   }
   return text
@@ -105,6 +110,7 @@ function parseImport(text) {
     const email = normalizeEmail(raw.slice(0, separator));
     if (separator < 0 || !email) throw requestError(400, `第 ${index + 1} 行邮箱或分隔格式错误`);
     let rest = raw.slice(separator + 4);
+    let mailApiUrl = "";
     // Account exports may append mailbox information after the current 2FA key.
     // Parse from the right so passwords containing the separator still work.
     const mailboxSeparator = rest.lastIndexOf("----");
@@ -114,6 +120,7 @@ function parseImport(text) {
       const secret = rest.slice(secretSeparator + 4, mailboxSeparator).trim();
       const isSecret = (value) => /^[A-Z2-7]{16,128}={0,6}$/.test(value.toUpperCase().replace(/\s/g, ""));
       if (normalizeEmail(mailbox) || /^https?:\/\//i.test(mailbox) || (isSecret(secret) && !isSecret(mailbox)) || (!secret && !mailbox)) {
+        if (validateMailApiUrl(mailbox)) mailApiUrl = mailbox;
         rest = rest.slice(0, mailboxSeparator);
       }
     }
@@ -126,7 +133,7 @@ function parseImport(text) {
       try { totpSecret = normalizeSecret(inputSecret); }
       catch { throw requestError(400, `第 ${index + 1} 行 2FA 密钥必须为 16 至 128 位 Base32 字符`); }
     }
-    rows.set(email, { email, password, totpSecret });
+    rows.set(email, { email, password, totpSecret, ...(mailApiUrl ? { mailApiUrl } : {}) });
   }
   if (!rows.size) throw requestError(400, "请至少填写一行账号信息");
   return [...rows.values()];
@@ -145,7 +152,7 @@ function publicAccount(account) {
     importedAt: validDate(account.importedAt),
     importOrder: Number.isSafeInteger(account.importOrder) && account.importOrder > 0 ? account.importOrder : 0,
     logoutStatus: LOGOUT_STATUSES.has(account.logoutStatus) ? account.logoutStatus : "idle",
-    logoutError: Object.values(ERRORS).includes(account.logoutError) ? account.logoutError : "",
+    logoutError: KNOWN_ERRORS.has(account.logoutError) ? account.logoutError : "",
     logoutAt: validDate(account.logoutAt),
     sessionOnly: account.sessionOnly === true,
   };
@@ -160,10 +167,12 @@ function credentialsOnly(value = {}) {
     password: typeof value.password === "string" ? value.password : "",
     totpSecret: typeof value.totpSecret === "string" ? value.totpSecret : "",
     proxyUrl: typeof value.proxyUrl === "string" ? value.proxyUrl : "",
+    ...(typeof value.mailApiUrl === "string" ? { mailApiUrl: value.mailApiUrl } : {}),
+    ...(typeof value.mailRequestBody === "string" ? { mailRequestBody: value.mailRequestBody } : {}),
   };
 }
 
-export async function createMfaWorkspace({ root, protocolScript, credentialStore, proxyPool = null, deferCredentialRecovery = false, isAccountBusy = () => false, onSuccess = async () => {}, resolveAuthorization = async () => null, onLogout = async () => {}, onSyncAuthorization = async () => { throw requestError(409, "账号授权同步暂不可用"); } }) {
+export async function createMfaWorkspace({ root, protocolScript, credentialStore, proxyPool = null, mailRequest = () => ({}), deferCredentialRecovery = false, isAccountBusy = () => false, onSuccess = async () => {}, resolveAuthorization = async () => null, onLogout = async () => {}, onSyncAuthorization = async () => { throw requestError(409, "账号授权同步暂不可用"); } }) {
   const directory = path.join(path.resolve(root), "mfa");
   const metadataPath = path.join(directory, "accounts.json");
   const accounts = new Map();
@@ -221,7 +230,7 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
       accounts: [...accounts.values()].sort((a, b) =>
         (b.importOrder || Date.parse(b.importedAt || b.createdAt) || 0) - (a.importOrder || Date.parse(a.importedAt || a.createdAt) || 0)
       ).map(publicAccount), concurrency,
-      running: [...accounts.values()].some(processing),
+      running: activeTasks.size > 0 || [...accounts.values()].some(processing),
       ...(initializationError ? { error: initializationError } : {}),
     };
   }
@@ -271,9 +280,10 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
     await appendLog(account, `[process] 开始${entry.operation === "logout_all" ? "登出所有设备" : "修改 2FA"}，账号：${account.email}`);
     await appendLog(account, `[proxy] ${credentials.proxyUrl ? "已分配代理，本次流程保持同一代理" : "直连"}`);
     return new Promise((resolve) => {
-      const reuseOnly = args.includes("--mfa-session") || entry.operation === "logout_all";
+      const reuseOnly = entry.operation === "logout_all" || args.includes("--mfa-session") && !args.includes("--mfa-auto-relogin");
       const child = spawn(process.execPath, [protocolScript, ...args, "--verbose"], {
-        env: { ...protocolEnvironment(), ...workspaceChildOptions(root), CHATGPT_LOGIN_PASSWORD: reuseOnly ? "" : credentials.password, CHATGPT_TOTP_SECRET: reuseOnly ? "" : credentials.totpSecret, CHATGPT_PROXY_URL: credentials.proxyUrl },
+        env: { ...protocolEnvironment(), ...workspaceChildOptions(root), CHATGPT_LOGIN_PASSWORD: reuseOnly ? "" : credentials.password, CHATGPT_TOTP_SECRET: reuseOnly ? "" : credentials.totpSecret, CHATGPT_PROXY_URL: credentials.proxyUrl,
+          TOSUB2_MFA_MAILBOX: !reuseOnly && credentials.mailApiUrl ? JSON.stringify({ url: credentials.mailApiUrl, request: { ...mailRequest(), body: credentials.mailRequestBody || "" } }) : "" },
         stdio: ["ignore", "pipe", "pipe", "ipc"], windowsHide: true,
       });
       attachWorkspaceStorage(child, root);
@@ -411,6 +421,22 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
     } catch { throw operationError("credentials"); }
   }
 
+  async function rotationSessionPath(account, authorization) {
+    const ownPath = sessionPath(account);
+    const candidates = [];
+    for (const target of [...new Set([authorization?.sessionPath, ownPath].filter(Boolean))]) {
+      try { candidates.push({ target, session: await readMfaSession(target, account.email) }); }
+      catch (error) {
+        if (!["MFA_SESSION_EXPIRED", "MFA_SESSION_MISSING"].includes(error.mfaCode)) throw operationError(error.mfaCode || "MFA_SESSION_INVALID");
+      }
+    }
+    candidates.sort((a, b) => (Date.parse(b.session.expiresAt) || 0) - (Date.parse(a.session.expiresAt) || 0));
+    const selected = candidates[0];
+    if (!selected) return null;
+    if (selected.target !== ownPath) await writeMfaSession(ownPath, selected.session, account.email);
+    return ownPath;
+  }
+
   async function finishCheckpoint(account, checkpoint, entry) {
     if (entry?.interrupted) throw operationError("interrupted");
     await serialize(async () => {
@@ -422,7 +448,8 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
       const credentials = activeCredentials.get(account.id) || await loadCredentials(account);
       const updated = { ...credentials, totpSecret: normalizeSecret(checkpoint.secret) };
       await credentialStore.save(account.email, updated);
-      await onSuccess(account.email, { ...updated });
+      const session = await readMfaSession(sessionPath(account), account.email).catch(() => null);
+      await onSuccess(account.email, { ...updated }, session);
     } catch { throw operationError("synchronize"); }
     if (entry?.interrupted) throw operationError("interrupted");
     await serialize(async () => {
@@ -457,11 +484,17 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
       let checkpoint = await readCheckpoint(account);
       if (checkpoint?.activation_succeeded !== true) {
         if (isAccountBusy(account.email)) throw operationError("busy");
-        const credentials = activeCredentials.get(account.id) || await loadCredentials(account);
-        const reusable = await reusableSessionPath(account, account.sessionOnly);
+        const credentials = { ...(activeCredentials.get(account.id) || await loadCredentials(account, false)) };
+        const authorization = await resolveAuthorization(account.email);
+        for (const field of ["password", "totpSecret", "mailApiUrl", "mailRequestBody"]) {
+          if (authorization?.credentials?.[field]) credentials[field] = authorization.credentials[field];
+        }
+        activeCredentials.set(account.id, credentials);
+        const reusable = await rotationSessionPath(account, authorization);
+        if (!reusable && !credentials.password && !credentials.mailApiUrl) throw operationError("MFA_PASSWORD_REQUIRED");
         if (entry.interrupted) throw operationError("interrupted");
         if (checkpoint) await appendLog(account, `[resume] 从检查点继续，阶段：${STAGE_MESSAGES[checkpoint.stage] || checkpoint.stage}`);
-        await runProtocol(account, entry, ["--rotate-totp", "--email", account.email, "--totp-result", checkpointPath(account),
+        await runProtocol(account, entry, ["--rotate-totp", "--mfa-auto-relogin", "--email", account.email, "--totp-result", checkpointPath(account),
           "--mfa-session-output", sessionPath(account), ...(reusable ? ["--mfa-session", reusable] : [])], credentials);
         if (entry.interrupted) throw operationError("interrupted");
         checkpoint = await readCheckpoint(account);
@@ -572,7 +605,8 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
         const written = [];
         try {
           for (const row of parsed) {
-            await credentialStore.save(row.email, { password: row.password, totpSecret: row.totpSecret, proxyUrl: previous.get(row.email).proxyUrl });
+            await credentialStore.save(row.email, { ...previous.get(row.email), password: row.password, totpSecret: row.totpSecret, proxyUrl: previous.get(row.email).proxyUrl,
+              ...(row.mailApiUrl ? { mailApiUrl: row.mailApiUrl } : {}) });
             written.push(row.email);
           }
         } catch {
@@ -707,12 +741,14 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
         for (const email of emails) {
           const authorization = await resolveAuthorization(email);
           if (!authorization?.sessionPath) throw operationError("MFA_SESSION_MISSING");
-          let session;
+          const credentials = credentialsOnly(authorization.credentials);
+          let session = null;
           try { session = await readMfaSession(authorization.sessionPath, email); }
-          catch (error) { throw operationError(error.mfaCode || "MFA_SESSION_INVALID"); }
+          catch (error) {
+            if (!["MFA_SESSION_EXPIRED", "MFA_SESSION_MISSING"].includes(error.mfaCode) || !credentials.password && !credentials.mailApiUrl) throw operationError(error.mfaCode || "MFA_SESSION_INVALID");
+          }
           const existing = [...accounts.values()].find((account) => account.email === email);
           const target = existing || { id: crypto.randomUUID(), email, createdAt: new Date().toISOString(), changedAt: "" };
-          const credentials = credentialsOnly(authorization.credentials);
           if (credentials.totpSecret) credentials.totpSecret = normalizeSecret(credentials.totpSecret);
           const previousCredentials = credentialsOnly(await credentialStore.load(email));
           const checkpoint = existing ? await readCheckpoint(existing) : null;
@@ -730,7 +766,7 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
             if (checkpoint) credentials.proxyUrl = previousCredentials.proxyUrl;
             else if (proxyPool) credentials.proxyUrl = proxyPool.resolve({ mode: "workspace" });
             await credentialStore.save(target.email, credentials);
-            await writeMfaSession(sessionPath(target), session, target.email);
+            if (session) await writeMfaSession(sessionPath(target), session, target.email);
             target.sessionOnly = true;
             target.hasPassword = Boolean(credentials.password);
             target.hasTotpKey = Boolean(credentials.totpSecret);
@@ -755,7 +791,7 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
         }
         for (const { target, credentials } of prepared) {
           activeCredentials.set(target.id, credentials);
-          await appendLog(target, "[queued] 从账号授权页发起 MFA 修改，复用已有授权；失效时停止并提示，不自动登录");
+          await appendLog(target, "[queued] 从账号授权页发起 MFA 修改，优先使用最新会话；授权被拒绝时用保存资料自动重新登录一次");
         }
       });
     } finally { release(); }
@@ -966,7 +1002,7 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
           ...value, email,
           status: STATUSES.has(value.status) ? value.status : "interrupted",
           stage: STAGES.has(value.stage) ? value.stage : "interrupted",
-          error: Object.values(ERRORS).includes(value.error) ? value.error : "",
+          error: KNOWN_ERRORS.has(value.error) ? value.error : "",
           updatedAt: validDate(value.updatedAt) || new Date().toISOString(), changedAt: validDate(value.changedAt),
         });
         accounts.set(account.id, account);
@@ -979,7 +1015,7 @@ export async function createMfaWorkspace({ root, protocolScript, credentialStore
           accountId: accounts.has(value.accountId) ? value.accountId : "", email,
           operation: value.operation === "logout_all" ? "logout_all" : "rotate",
           status: value.status, stage: STAGES.has(value.stage) ? value.stage : "interrupted",
-          error: Object.values(ERRORS).includes(value.error) ? value.error : "",
+          error: KNOWN_ERRORS.has(value.error) ? value.error : "",
           startedAt: validDate(value.startedAt), finishedAt: validDate(value.finishedAt), changedAt: validDate(value.changedAt),
         }];
       });

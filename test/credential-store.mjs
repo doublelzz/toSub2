@@ -36,6 +36,9 @@ try {
   };
   await store.save(email, updatedCredentials);
   assert.deepEqual(await store.load(email), updatedCredentials);
+  const withMailbox = { ...updatedCredentials, mailApiUrl: "https://mail.fixture.invalid/?token=synthetic-secret", mailRequestBody: '{"mailbox":"synthetic"}' };
+  await store.save(email, withMailbox);
+  assert.deepEqual(await store.load(email), withMailbox, "mailbox credentials must survive the encrypted credential round trip");
 
   const storedFiles = await fs.readdir(tempRoot);
   assert.equal(storedFiles.length, 1);

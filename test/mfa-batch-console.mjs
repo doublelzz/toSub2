@@ -14,7 +14,7 @@ const processCalls = path.join(root, "process-calls.jsonl");
 await fs.writeFile(script, `
 import fs from ${JSON.stringify(new URL("../src/workspace-storage.mjs", import.meta.url).href)};
 const arg = name => process.argv[process.argv.indexOf(name) + 1];
-if (!process.argv.includes('--rotate-totp') || !process.argv.includes('--mfa-session') || process.env.CHATGPT_LOGIN_PASSWORD || process.env.CHATGPT_TOTP_SECRET) process.exit(90);
+if (!process.argv.includes('--rotate-totp') || !process.argv.includes('--mfa-auto-relogin') || !process.argv.includes('--mfa-session')) process.exit(90);
 const email = arg('--email');
 const session = JSON.parse(await fs.readFile(arg('--mfa-session'), 'utf8'));
 if (session.email !== email || !session.accessToken) process.exit(91);

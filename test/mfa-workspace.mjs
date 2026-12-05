@@ -33,9 +33,10 @@ if (process.argv.includes("--logout-all")) {
 }
 const target = process.argv[process.argv.indexOf("--totp-result") + 1];
 const log = path.join(path.dirname(target), "mock-runs.jsonl");
-await fs.appendFile(log, JSON.stringify({email, event:"start", at:Date.now(), proxy:process.env.CHATGPT_PROXY_URL || ""}) + "\\n");
+const sourceSession = process.argv.includes('--mfa-session') ? JSON.parse(await fs.readFile(process.argv[process.argv.indexOf('--mfa-session') + 1], 'utf8')) : null;
+await fs.appendFile(log, JSON.stringify({email, event:"start", at:Date.now(), proxy:process.env.CHATGPT_PROXY_URL || "", reused:!!sourceSession, freshSource:sourceSession?.accessToken === 'newer-auth-session', automaticLogin:process.argv.includes('--mfa-auto-relogin')}) + "\\n");
 if (!process.argv.includes("--rotate-totp") || (!process.argv.includes("--mfa-session") && !process.env.CHATGPT_LOGIN_PASSWORD)) process.exit(8);
-if (process.argv.includes("--mfa-session") && (process.env.CHATGPT_LOGIN_PASSWORD || process.env.CHATGPT_TOTP_SECRET)) process.exit(11);
+if (process.argv.includes("--mfa-session") && !process.argv.includes('--mfa-auto-relogin') && (process.env.CHATGPT_LOGIN_PASSWORD || process.env.CHATGPT_TOTP_SECRET)) process.exit(11);
 const sessionTarget = process.argv[process.argv.indexOf("--mfa-session-output") + 1];
 await fs.writeFile(sessionTarget, JSON.stringify({type:"chatgpt-session",version:1,email,accessToken:"synthetic-private-session",accountId:"fixture-account",expiresAt:"2099-01-01T00:00:00Z"}));
 console.log('[mfa-stage] authenticated');
@@ -127,6 +128,30 @@ try {
   assert.match(reusedAfterRestart.instance.list().accounts[0].logoutError, /授权已过期/);
   assert.equal((await logRows(reusedAfterRestart.directory)).filter((row) => row.event === "logout-start").length, 1);
 
+  await fs.writeFile(sessionSource, JSON.stringify({ ...session, accessToken: "newer-auth-session", expiresAt: "2099-01-01T00:00:00Z" }));
+  const refreshed = await workspace("fresh-authorization", {
+    resolveAuthorization: async () => ({ sessionPath: sessionSource, credentials: { password: "saved-password", totpSecret: oldSecret } }),
+  });
+  await refreshed.instance.importAccounts(`${sessionEmail}----saved-password----${oldSecret}`);
+  const refreshedAccount = refreshed.instance.list().accounts[0];
+  await fs.writeFile(path.join(refreshed.directory, "mfa", `${refreshedAccount.id}.session.json`), JSON.stringify({ ...session, expiresAt: "2000-01-01T00:00:00Z" }));
+  await refreshed.instance.start({ ids: [refreshedAccount.id] });
+  await settled(refreshed.instance);
+  assert.equal(refreshed.instance.list().accounts[0].status, "success");
+  assert.equal((await logRows(refreshed.directory)).find(row => row.event === "start").freshSource, true, "a stale MFA copy must not hide a fresh authorization-page session");
+
+  await fs.writeFile(sessionSource, JSON.stringify({ ...session, expiresAt: "2000-01-01T00:00:00Z" }));
+  const automatic = await workspace("automatic-expired-authorization", {
+    resolveAuthorization: async () => ({ sessionPath: sessionSource, credentials: { password: "saved-password", totpSecret: oldSecret } }),
+  });
+  const automaticStart = await automatic.instance.startFromAuthorization(sessionEmail);
+  await settled(automatic.instance);
+  assert.equal(automatic.instance.list().accounts[0].status, "success");
+  assert.equal(automaticStart.started, 1);
+  const automaticRun = (await logRows(automatic.directory)).find(row => row.event === "start");
+  assert.equal(automaticRun.reused, false);
+  assert.equal(automaticRun.automaticLogin, true);
+
   const formats = await workspace("four-field-import");
   const boundaryPasswords = ["fixture-password-", "-fixture-password", "-fixture-password-", "--fixture-password--", "---fixture-password---", "-----fixture-password-----", "-"];
   const formatRows = [
@@ -177,11 +202,11 @@ try {
   await batchAuthorization.instance.importAccounts(batchEmails.map((address) => `${address}----original-password----${oldSecret}`).join("\n"));
   const beforeBatch = batchAuthorization.instance.list();
   const beforeBatchCredentials = structuredClone(batchAuthorization.store.values);
-  await fs.writeFile(batchSessions.get(batchEmails[1]), JSON.stringify({ ...session, email: batchEmails[1], expiresAt: "2000-01-01T00:00:00Z" }));
-  await assert.rejects(batchAuthorization.instance.startBatchFromAuthorization(batchEmails), { mfaCode: "MFA_SESSION_EXPIRED" });
+  await fs.writeFile(batchSessions.get(batchEmails[1]), JSON.stringify({ ...session, email: "different@example.com" }));
+  await assert.rejects(batchAuthorization.instance.startBatchFromAuthorization(batchEmails), { mfaCode: "MFA_SESSION_INVALID" });
   assert.deepEqual(batchAuthorization.instance.list(), beforeBatch, "preflight must preserve every account");
   assert.deepEqual(batchAuthorization.store.values, beforeBatchCredentials, "preflight must not replace any credentials");
-  assert.equal((await logRows(batchAuthorization.directory)).length, 0, "expired batch must not start any account");
+  assert.equal((await logRows(batchAuthorization.directory)).length, 0, "identity conflicts must not start any account");
   await fs.writeFile(batchSessions.get(batchEmails[1]), JSON.stringify({ ...session, email: batchEmails[1] }));
   let failedBatchWrite = false;
   batchAuthorization.store.beforeSave = async (address, credentials) => {

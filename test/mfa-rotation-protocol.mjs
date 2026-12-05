@@ -88,6 +88,58 @@ try {
   assert.match(result.output, /MFA_SESSION_EXPIRED/);
   assert.equal(rejectedReuse.calls.login + rejectedReuse.calls.disable, 0);
 
+  const writeRejected = fixture("valid-token-write-reauth", { requireWriteCookie: true });
+  await saveSession(writeRejected);
+  result = await run(writeRejected, {}, false, true, true);
+  assert.equal(result.code, 0, result.output);
+  await assertComplete(writeRejected);
+  assert.equal(writeRejected.writeRejections, 1, "a valid token may read MFA but need fresh cookies to change it");
+  assert.equal(writeRejected.calls.login, 1);
+  assert.equal(writeRejected.calls.disable, 1, "reconcile the original factor before retrying the mutation");
+  assert.equal(writeRejected.calls.enroll, 1);
+  assert.match(result.output, /signing in once/);
+
+  const persistentWriteFailure = fixture("write-reauth-still-rejected", { requireWriteCookie: true, rejectAllWrites: true });
+  await saveSession(persistentWriteFailure);
+  result = await run(persistentWriteFailure, {}, false, true, true);
+  assert.equal(result.code, 1);
+  assert.match(result.output, /MFA_AUTHENTICATION_REQUIRED/);
+  assert.doesNotMatch(result.output, /MFA_SESSION_EXPIRED/);
+  assert.equal(persistentWriteFailure.calls.login, 1, "reauthentication is bounded to one attempt");
+  assert.equal(persistentWriteFailure.calls.disable + persistentWriteFailure.calls.enroll, 0);
+  assert.equal((await read(persistentWriteFailure)).error_http_status, "401");
+  assert.equal((await read(persistentWriteFailure)).error_endpoint, "/backend-api/accounts/mfa/user/disable_in_house");
+
+  for (const [name, overrides] of [["automatic-expired-session", { expiresAt: "2000-01-01T00:00:00Z", accessToken: "opaque-expired" }], ["automatic-missing-session", null]]) {
+    const value = fixture(name);
+    if (overrides) await saveSession(value, overrides);
+    result = await run(value, {}, false, true, true);
+    assert.equal(result.code, 0, result.output);
+    await assertComplete(value);
+    assert.equal(value.calls.login, 1);
+  }
+  const wrongIdentityAuto = fixture("automatic-wrong-identity");
+  await saveSession(wrongIdentityAuto, { email: "different@example.com" });
+  result = await run(wrongIdentityAuto, {}, false, true, true);
+  assert.equal(result.code, 1); assert.match(result.output, /MFA_SESSION_INVALID/);
+  assert.equal(wrongIdentityAuto.calls.login, 0, "identity conflicts must never trigger automatic login");
+
+  const rejectedThenRefreshed = fixture("automatic-server-expired-session", { authorizationRejected: true, authorizationRefreshable: true });
+  await saveSession(rejectedThenRefreshed);
+  result = await run(rejectedThenRefreshed, {}, false, true, true);
+  assert.equal(result.code, 0, result.output);
+  await assertComplete(rejectedThenRefreshed);
+  assert.equal(rejectedThenRefreshed.calls.login, 1, "server-side expiry triggers exactly one fresh login");
+
+  const emailReauth = fixture("automatic-mailbox-reauth", { passwordless: true, emailGate: true, requireWriteCookie: true });
+  await saveSession(emailReauth);
+  result = await run(emailReauth, { TOSUB2_MFA_MAILBOX: JSON.stringify({ url: `${base}/mailbox?login_hint=${emailReauth.email}` }) }, false, true, true);
+  assert.equal(result.code, 0, result.output);
+  await assertComplete(emailReauth);
+  assert.equal(emailReauth.calls.login, 1);
+  assert.ok(emailReauth.mailboxReads >= 2);
+  assert.doesNotMatch(result.output, /654321/);
+
   const disableFailure = fixture("disable-failure", { failDisable: 1 });
   result = await run(disableFailure);
   assert.equal(result.code, 1);
@@ -296,7 +348,7 @@ async function saveSession(value, overrides = {}) {
     accessToken: value.accessToken, accountId: "fixture-account-id", deviceId: "fixture-device", chatgptBase: base, ...overrides }));
 }
 
-async function run(value, extraEnv = {}, logout = false, reuse = false) {
+async function run(value, extraEnv = {}, logout = false, reuse = false, autoRelogin = false) {
   if (logout && !await fs.stat(value.sessionPath).catch(() => null)) await saveSession(value);
   value.logoutAttempt = crypto.randomUUID();
   const child = spawn(process.execPath, [path.join(projectRoot, "src/protocol-login.mjs"),
@@ -304,6 +356,7 @@ async function run(value, extraEnv = {}, logout = false, reuse = false) {
     ...(logout ? ["--logout-all", "--logout-result", value.logoutResultPath, "--logout-attempt", value.logoutAttempt] : ["--rotate-totp", "--totp-result", value.resultPath]),
     ...(logout || reuse ? ["--mfa-session", value.sessionPath] : []),
     ...(!logout ? ["--mfa-session-output", value.sessionPath] : []),
+    ...(autoRelogin ? ["--mfa-auto-relogin"] : []),
     "--chatgpt-base", base, "--auth-base", base, "--native-http", "--verbose",
   ], {
     cwd: projectRoot, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
@@ -366,6 +419,10 @@ async function handle(req, res) {
   if (url.pathname === "/api/auth/providers") return send(200, {});
   if (url.pathname === "/api/auth/csrf") return send(200, { csrfToken: "fixture-csrf" });
   if (!value) return send(404, { error: "unknown fixture" });
+  if (url.pathname === "/mailbox") {
+    value.mailboxReads = (value.mailboxReads || 0) + 1;
+    return send(200, { messages: value.mailboxReads > 1 ? [{ id: "fresh-mail", received_at: new Date().toISOString(), content: "OpenAI verification code: 654321" }] : [] });
+  }
   if (url.pathname.startsWith("/oauth/")) { value.calls.oauth++; return send(500, {}); }
   if (url.pathname.includes("add-phone")) { value.calls.phone++; return send(500, {}); }
   if (url.pathname === "/api/accounts/create_account") { value.calls.create++; return send(500, {}); }
@@ -393,6 +450,11 @@ async function handle(req, res) {
       "oai-client-auth-session": { mfa_factors: [{ factor_type: "totp", id: value.active }] } });
   }
   if (url.pathname === "/api/accounts/mfa/issue_challenge") return send(200, {});
+  if (url.pathname === "/api/accounts/email-otp/validate") {
+    if (payload.code !== "654321") return send(400, { error: { code: "wrong_email_otp_code" } });
+    return send(200, { page: { type: "mfa_challenge" }, continue_url: `${base}/mfa-challenge/${value.active}`,
+      "oai-client-auth-session": { mfa_factors: [{ factor_type: "totp", id: value.active }] } });
+  }
   if (url.pathname === "/api/accounts/mfa/verify") {
     if (value.rejectTotp || payload.id !== value.active || !validTotp(payload.code, value.secret)) {
       return send(400, leakedError("invalid totp"));
@@ -400,6 +462,7 @@ async function handle(req, res) {
     return send(200, callback());
   }
   if (url.pathname === "/web-callback") {
+    if (value.authorizationRefreshable) value.authorizationRejected = false;
     res.setHeader("set-cookie", `__Secure-next-auth.session-token=${sessionValue}; Path=/`);
     return redirect("/");
   }
@@ -408,6 +471,10 @@ async function handle(req, res) {
     return send(200, { user: { email: value.sessionMismatch ? "someone-else@example.com" : email }, account: { id: "fixture-account-id" }, accessToken: value.accessToken });
   }
   if (req.headers.authorization !== `Bearer ${value.accessToken}` || value.authorizationRejected) return send(401, {});
+  if (req.method === "POST" && value.requireWriteCookie && (!(req.headers.cookie || "").includes(sessionValue) || value.rejectAllWrites)) {
+    value.writeRejections = (value.writeRejections || 0) + 1;
+    return send(401, leakedError("fresh account authentication required"));
+  }
   if (url.pathname === "/backend-api/accounts/logout_all") {
     value.calls.logout++;
     assert.equal(req.method, "POST");
